@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Starting Luna Bench</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="startup">
+  <div id="loading" role="status">
+    <div>
+      <canvas aria-hidden="true" hidden></canvas>
+      <strong>LUNA Benchmark Studio</strong>
+      <span>Loading workspace…</span>
+    </div>
+  </div>
+  <script src="studio.js"></script>
+  <script>Studio.startup().catch(console.error);</script>
+</body>
+</html>

@@ -217,6 +217,17 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn studio_themes() -> Vec<Value> {
+    let mut themes: Vec<Value> = serde_json::from_str(include_str!("../studio-themes.json")).unwrap();
+    let mut moonrise: Value = serde_json::from_str(include_str!(
+        "../../assets/themes/Luna-Moonrise/luna-moonrise.json"
+    )).unwrap();
+    moonrise["backgroundImageData"] = json!("studio-art/Luna-Moonrise/luna-orbit.png");
+    moonrise["banner"] = json!("peek");
+    themes.push(moonrise);
+    themes
+}
+
 fn load_themes() -> Vec<Value> {
     let dir = themes_dir();
     let _ = seed_theme_files(&dir);
@@ -267,10 +278,21 @@ fn load_themes() -> Vec<Value> {
             if !background_data.is_empty() {
                 data["backgroundImageData"] = json!(background_data);
             }
+            for field in ["headerImage", "loadingImage"] {
+                if let Some(image) = data[field].as_str() {
+                    data[field] = json!(resolve_theme_background(image, &dir));
+                }
+            }
             data["id"] = json!(id);
             data["name"] = json!(name);
             data["author"] = json!(author);
             themes.push(data);
+        }
+    }
+    // User packs with matching IDs take precedence over bundled themes.
+    for theme in studio_themes() {
+        if seen_ids.insert(theme["id"].as_str().unwrap().to_owned()) {
+            themes.push(theme);
         }
     }
     let order = |id: &str| -> usize {
@@ -2223,6 +2245,8 @@ fn latest_live_gate(project: &Value) -> Value {
     best.map(|(_, value)| value).unwrap_or(Value::Null)
 }
 
+mod hardware;
+
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
     let test_kit = kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
     json!({
@@ -2232,6 +2256,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
             "mode": project.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             "testKit": test_kit,
             "testKitOptions": ["Standard Kit", "FairBench Kit"],
+            "hardware": hardware::host(),
             "buildDir": project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""),
             "game": project.get("game").and_then(|v| v.as_str()).unwrap_or(""),
         },
@@ -4644,12 +4669,37 @@ fn preview_driver(window: tauri::WebviewWindow, dir: PathBuf) {
     });
 }
 
+#[tauri::command]
+fn startup_appearance(pinned: Option<String>) -> Value {
+    let themes = load_themes();
+    let saved = current_theme_id(&read_state(), &themes);
+    let find = |id: &str| themes.iter().find(|theme| theme["id"] == id);
+    pinned.as_deref().and_then(find).or_else(|| find(&saved)).cloned().unwrap_or_default()
+}
+
+#[tauri::command]
+fn show_dashboard(app: AppHandle) -> Result<(), String> {
+    if let Some(splash) = app.get_webview_window("splash") {
+        let main = app.get_webview_window("main").ok_or("Dashboard unavailable")?;
+        main.show().map_err(|err| err.to_string())?;
+        splash.destroy().map_err(|err| err.to_string())?;
+        let _ = main.set_focus();
+    }
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|app| {
             let _ = seed_theme_files(&themes_dir());
+            // Keep the dashboard reachable if frontend initialization fails.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                let _ = show_dashboard(handle);
+            });
             if let Ok(dir) = std::env::var("BENCH_STUDIO_PREVIEW_DIR") {
                 if !dir.trim().is_empty() {
                     let path = PathBuf::from(dir);
@@ -4663,6 +4713,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            startup_appearance,
+            show_dashboard,
             load_project_state,
             save_project_settings,
             reuse_saved_paths,
@@ -4707,6 +4759,21 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn studio_packs_have_distinct_scenes_and_resolvable_ids() {
+        let themes = studio_themes();
+        let mut scenes = HashSet::new();
+        assert_eq!(themes.len(), 9);
+        for theme in &themes {
+            let id = theme["id"].as_str().unwrap();
+            assert_eq!(resolve_theme_id(theme["name"].as_str().unwrap(), &themes), id);
+            assert!(theme["vars"]["--accent"].is_string());
+            let scene = theme["backgroundImageData"].as_str().unwrap();
+            assert!(scenes.insert(scene));
+            assert!(repo_assets().join("themes").join(scene.strip_prefix("studio-art/").unwrap()).is_file());
+        }
+    }
 
     fn repo_assets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("assets")

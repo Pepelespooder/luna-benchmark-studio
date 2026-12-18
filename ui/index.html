@@ -14,7 +14,12 @@
 
   <div class="app-shell">
     <aside class="sidebar glass-panel">
-      <div class="wordmark"><img class="brand-logo" src="luna-logo.png" alt="Luna logo" /><span>LUNA BENCH</span></div>
+      <div class="wordmark"><svg width="0" height="0" aria-hidden="true" style="position:absolute">
+        <filter id="logoInk" color-interpolation-filters="sRGB">
+          <feColorMatrix type="luminanceToAlpha"/>
+          <feComponentTransfer><feFuncR type="linear" intercept="1"/><feFuncG type="linear" intercept="1"/><feFuncB type="linear" intercept="1"/></feComponentTransfer>
+        </filter>
+      </svg><img class="brand-logo" src="luna-logo.png" alt=""><span>LUNA</span><small>Benchmark Studio</small></div>
       <nav class="nav" id="nav">
         <button class="nav-item active" data-view="benchmarks">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6V11h-6v9Zm0-16v5h6V4h-6Z"/></svg>
@@ -42,6 +47,11 @@
         </button>
       </nav>
       <div class="sidebar-spacer"></div>
+      <div class="theme-picker">
+        <label class="field-label" for="studioTheme">Theme</label>
+        <div class="select-wrap"><select id="studioTheme"></select></div>
+        <button class="btn btn-sm btn-ghost" id="pinTheme">Set as default</button>
+      </div>
       <div class="sidebar-kit glass-inset">
         <label class="field-label" for="sidebarKit">Active Kit</label>
         <div class="select-wrap">
@@ -57,7 +67,7 @@
     </aside>
 
     <main class="main">
-      <header class="topbar">
+      <header class="topbar"><canvas id="scene" aria-hidden="true" hidden></canvas>
         <div>
           <h1 id="pageTitle">Benchmarks</h1>
           <div class="subtitle" id="pageSubtitle"></div>
@@ -106,6 +116,8 @@
   </section>
 
   <div class="toast hidden" id="toast"></div>
+  <div id="loading" hidden role="status"><div><canvas aria-hidden="true" hidden></canvas><strong>LUNA Benchmark Studio</strong><span></span></div></div>
+  <script src="studio.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

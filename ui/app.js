@@ -138,6 +138,8 @@
       document.body.dataset.theme = selected.name || selected.id || "Nova Blue";
       document.body.dataset.themeId = selected.id || "";
       applyBackgroundAppearance(selected);
+      $("#bg-layer").classList.toggle("orbit", selected.banner === "peek" && !state.settings.background_image && !state.settings.background_image_data);
+      Studio.sync(themes, selected);
       return;
     }
     const fallback = typeof themeOrName === "string" ? themeOrName : "Nova Blue";
@@ -390,10 +392,20 @@
     if (pill) pill.textContent = displayKitName(state?.project?.testKit || state?.project?.name);
   }
 
+  let startupTheme;
+  async function selectTheme(id) {
+    const previous = startupTheme;
+    startupTheme = null;
+    const result = await call("save_settings", { theme: id });
+    if (!result?.ok) startupTheme = previous;
+    renderAll();
+  }
+
   function renderAll() {
     updateNav();
     updateTopbar();
     if (!state) return;
+    if (startupTheme) state.settings.theme = startupTheme.id;
     applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Nova Blue");
     $("#sidebarKit").innerHTML = (state.project.testKitOptions || []).map((label) =>
       `<option value="${esc(label)}" ${label === state.project.testKit ? "selected" : ""}>${esc(label)}</option>`).join("");
@@ -430,6 +442,7 @@
   }
 
   function hardwareSpec() {
+    if (state.project.hardware?.["OS Name"]) return state.project.hardware;
     const results = (state && state.results) || {};
     const direct = results.screen && results.screen.systemSpecification;
     if (direct && Object.keys(direct).length) return direct;
@@ -509,12 +522,13 @@
       </div>
       <div class="bench-split">
         <section class="bench-main">
+          ${renderQueueCard()}
+        </section>
+        <aside class="bench-side">
           <div class="glass-card console-card">
             <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open %TEMP%\\LunaBench">Open Logs Folder</button></div></div>
             <pre class="live-console" id="liveConsole">${esc(consoleText)}</pre>
           </div>
-        </section>
-        <aside class="bench-side">
           <div class="glass-card recent-card">
             <div class="recent-head"><h2>Recent Run</h2><button class="link-btn" id="viewResultsLink">View Results</button></div>
             <div class="recent-metrics">
@@ -523,7 +537,7 @@
             </div>
             <div class="gate-dots">${gateDots}</div>
           </div>
-          ${renderQueueCard()}
+
         </aside>
       </div>
     </div>`;
@@ -585,7 +599,7 @@
   function renderCatalogRows() {
     const entries = catalogFilteredRows();
     if (!entries.length) {
-      return `<tr><td colspan="7" class="empty-state">No builds or catalog entries match this view.</td></tr>`;
+      return `<tr><td colspan="7" class="empty-state ${catalogMergedRows().length ? "" : "builds-empty"}">No builds or catalog entries match this view.</td></tr>`;
     }
     return entries.map(({ row, card }) => {
       const slug = String((card && card.slug) || (row && row.slug) || "");
@@ -831,8 +845,9 @@
 
   function renderQueueCard() {
     const rows = state.queue || [];
+    for (const id of selectedQueue) if (!rows.some(row => String(row.id) === id)) selectedQueue.delete(id);
     const body = rows.length ? rows.map((row) => `
-      <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(row.id) ? "selected" : ""}">
+      <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(String(row.id)) ? "selected" : ""}">
         <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
         <td class="mono">${esc(row.revision)}</td>
         <td>${esc(row.testKit)}</td>
@@ -851,7 +866,7 @@
       </div>`;
     return `<div class="glass-card queue-card">
       <h2 class="card-title">Run Queue</h2>
-      <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
+      ${rows.length ? '<p class="card-sub">Select rows to reorder, pause, remove or run.</p>' : ""}
       ${table}
       <div class="queue-toolbar">
         <div class="toolbar-group">
@@ -875,6 +890,7 @@
         const id = row.dataset.queueId;
         if (selectedQueue.has(id)) selectedQueue.delete(id); else selectedQueue.add(id);
         row.classList.toggle("selected", selectedQueue.has(id));
+        updateLiveStrip(state.live);
       };
       row.ondblclick = () => call("queue_action", "run_selected", [row.dataset.queueId]);
     });
@@ -1162,6 +1178,32 @@
       </div>`;
   }
 
+  let baselineId = "";
+  function comparisonChart(runs, run) {
+    const metrics = [["avgFps", "Average FPS"], ["low1Fps", "1% low"], ["low01Fps", "0.1% low"]];
+    const candidates = runs.filter(item => toNum(item.avgFps) !== null);
+    const baseline = candidates.find(item => item.id === baselineId && item.id !== run.id);
+    const pairs = metrics.map(([key, label]) => ({
+      label, actual: toNum(run[key]), reference: toNum(baseline?.[key])
+    })).filter(pair => pair.actual !== null && pair.actual >= 0);
+    if (!pairs.length) return "";
+    const scale = Math.max(1, ...pairs.flatMap(pair => [pair.actual, pair.reference || 0]));
+    const options = candidates.filter(item => item.id !== run.id).map(item =>
+      `<option value="${esc(item.id)}" ${item === baseline ? "selected" : ""}>${esc(item.label || item.build)}</option>`
+    ).join("");
+    const bars = pairs.map(({label, actual, reference}) => {
+      const delta = reference > 0 ? signedDecimal(100 * (actual / reference - 1)) + "%" : "";
+      return `<div class="fps-row"><span>${label}</span>
+        <div><div class="fps-fill" style="width:${100 * actual / scale}%"></div>
+        ${reference >= 0 && reference !== null ? `<div class="fps-fill reference" style="width:${100 * reference / scale}%"></div>` : ""}</div>
+        <strong>${oneDecimal(actual)}</strong><span>${reference === null ? "" : oneDecimal(reference) + " " + delta}</span></div>`;
+    }).join("");
+    return `<section class="glass-card fps-chart" aria-label="Frame rate comparison">
+      <div class="recent-head"><h2>Frame rate · FPS</h2>
+      ${options ? `<label>Baseline <select id="baseline"><option value="">None</option>${options}</select></label>` : ""}</div>
+      ${bars}</section>`;
+  }
+
   function renderResults() {
     const data = state.results || {};
     const history = data.history || [];
@@ -1178,7 +1220,7 @@
               <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
               <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
               <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("")}</tbody>
-          </table></div>` : `<div class="empty-state">No recorded results yet.</div>`}
+          </table></div>` : `<div class="empty-state results-empty">No recorded results yet.</div>`}
         </div>
       </div>`;
     }
@@ -1190,6 +1232,7 @@
       ${renderRunBar(runs, run)}
       ${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
       ${renderRunDetail(run, run.id === defaultRun(runs).id)}
+      ${comparisonChart(runs, run)}
       ${renderRanking(runs, run)}
       ${history.length ? `<div class="glass-card">
         <h2 class="card-title">Historical Comparison</h2>
@@ -1284,6 +1327,12 @@
   }
 
   function wireResults() {
+    const baseline = $("#baseline");
+    if (baseline) baseline.onchange = () => {
+      baselineId = baseline.value;
+      renderView();
+      $("#baseline")?.focus({preventScroll: true});
+    };
     const root = $("#viewRoot");
     $$("[data-result-tab]", root).forEach((btn) => {
       btn.onclick = () => { selectedPass = btn.dataset.resultTab; renderView(); };
@@ -1570,8 +1619,7 @@
     });
     const theme = $("#settingsTheme");
     if (theme) theme.onchange = async () => {
-      applyTheme(theme.value);
-      await call("save_settings", { theme: theme.value });
+      await selectTheme(theme.value);
     };
     const setBg = $("#settingsSetBackground");
     if (setBg) setBg.onclick = () => {
@@ -1613,6 +1661,7 @@
   }
 
   function renderView() {
+    document.body.dataset.view = current;
     const root = $("#viewRoot");
     if (!root || !state) return;
     // Results re-renders on every selection, sort and refresh: keep the scroll position there.
@@ -1639,6 +1688,10 @@
     if (!stateEl) return;
     stateEl.textContent = live.state || "IDLE";
     stateEl.classList.toggle("running", Boolean(live.running));
+    $("#abortRun").hidden = !live.running;
+    $$("[data-queue-action]").forEach(button => {
+      button.disabled = Boolean(live.running) || (button.dataset.queueAction !== "run_queue" && !selectedQueue.size);
+    });
     const p = $("#livePass");
     if (p) p.textContent = live.scene ? `Scene: ${live.scene}${live.retry ? ` (${live.retry})` : ""}` : (live.pass || "Scene: -");
     const e = $("#liveElapsed"); if (e) e.textContent = `Elapsed: ${Number(live.elapsed || 0).toFixed(1)}s`;
@@ -1664,6 +1717,7 @@
     if (bridge && typeof bridge.live_status === "function") {
       try {
         const live = await bridge.live_status();
+        state.live = live;
         updateLiveStrip(live);
       } catch (_) {}
     }
@@ -1676,6 +1730,18 @@
   function closeModal() { $("#modalBackdrop").classList.add("hidden"); }
 
   function wireStatic() {
+    $("#studioTheme").onchange = event => selectTheme(event.target.value);
+    document.addEventListener("keydown", event => {
+      if (!event.ctrlKey || event.altKey || $("#modalBackdrop:not(.hidden)")) return;
+      const view = ["benchmarks", "builds", "results", "settings"][Number(event.key) - 1];
+      if (view) {
+        event.preventDefault();
+        document.querySelector(`[data-view="${view}"]`).click();
+      } else if (event.key === "f" && $("#catalogSearch")) {
+        event.preventDefault();
+        $("#catalogSearch").select();
+      }
+    });
     $$("#nav .nav-item").forEach((btn) => {
       btn.onclick = () => { current = btn.dataset.view; updateNav(); updateTopbar(); renderView(); };
     });
@@ -1728,10 +1794,16 @@
     wireTauriEvents();
     try {
       state = await api().get_state();
+      startupTheme = Studio.defaultTheme(state.themes || []);
       renderAll();
+      if (!isTauri()) Studio.splash(startupTheme || state.themes?.find(t => t.id === state.settings.theme) || {name:"Luna Bench"});
       setStatus(state.status || "Ready");
     } catch (err) {
       setStatus("Load error: " + String(err));
+    }
+    if (isTauri()) {
+      const delay = Math.max(0, 1050 - performance.now());
+      setTimeout(() => tauriInvoke("show_dashboard").catch(err => setStatus(String(err))), delay);
     }
     setInterval(pollLive, 1000);
   }

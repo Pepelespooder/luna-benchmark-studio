@@ -10,7 +10,20 @@
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "splash",
+        "url": "splash.html",
+        "title": "Starting Luna Bench",
+        "width": 500,
+        "height": 220,
+        "center": true,
+        "resizable": false,
+        "decorations": false,
+        "skipTaskbar": true,
+        "backgroundColor": "#090D16"
+      },
+      {
         "label": "main",
+        "visible": false,
         "title": "Luna Bench",
         "width": 1440,
         "height": 900,

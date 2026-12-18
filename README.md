@@ -64,6 +64,28 @@ top of [ui/styles.css](ui/styles.css)). Settings → *Open Themes Folder*
 opens the folder; drop a theme JSON in and it appears in the theme picker —
 no rebuild needed.
 
+### Studio desktop controls
+
+Use the sidebar to switch themes. **Set as default** pins the startup theme
+in this desktop profile. **Clear default** resumes using the last saved theme.
+The nine Studio packs share artwork with Qt in `assets/themes/`. Cargo stages
+the PNGs under `ui/studio-art/` when building. Edit the source artwork
+in `assets/themes/` and keep generated copies out of Git.
+
+A custom pack can set `headerImage`, `loadingImage` and `loadingCaption` alongside
+`backgroundImage`. Relative image paths resolve from the themes folder.
+Use `--cta-gradient` and `--cta-text` in `vars` for primary button colors.
+A custom pack with a bundled ID takes precedence.
+
+Ctrl+1 through Ctrl+4 open Benchmarks, Builds, Results and Settings.
+Ctrl+F focuses search on Builds. In Results, select a baseline to compare
+average FPS and low percentiles on a shared scale. Use matching presets
+and hardware for meaningful comparisons.
+
+Run `cargo test --locked -p bench-studio` and `node --test tests/studio-ui.test.cjs`
+to check the Tauri integration. The Linux shell can display host information.
+Benchmark execution and elevated capture still use Windows tools.
+
 ### Stage 2 — Rust IPC (`src-tauri`)
 
 The Rust backend bridges the UI and the runner:
