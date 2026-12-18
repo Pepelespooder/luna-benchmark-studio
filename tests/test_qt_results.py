@@ -1,4 +1,4 @@
-"""Tests for studio_qt.pages_results.ResultsPage (Qt bitelets W3 + P3).
+"""Tests for studio_qt.pages_results.ResultsPage.
 
 Constructs the page with a stub window exposing exactly the shell
 contract (``.state``, ``.project``, ``.save()``, ``.show_page(name)``,
@@ -272,7 +272,7 @@ class ResultsPageTests(unittest.TestCase):
         self.assertEqual(page.table.rowCount(), 0)
         self.assertFalse(page.empty_label.isHidden())
 
-    # -- P3 parity: header, gates strip, screen panel -------------------------
+    # -- header, gates strip, screen panel -------------------------
     def test_header_project_label(self):
         self.project["name"] = "Alpha Kit"
         page = self.make_page(StubWindow(self.project))
@@ -336,7 +336,7 @@ class ResultsPageTests(unittest.TestCase):
             page.results_screen.toPlainText(),
         )
 
-    # -- P3 parity: metric combo, chart, empty state ---------------------------
+    # -- metric combo, chart, empty state ---------------------------
     def test_metric_combo_options_and_chart_values(self):
         page = self.make_page(StubWindow(self.project))
         self.assertEqual(
@@ -377,7 +377,7 @@ class ResultsPageTests(unittest.TestCase):
         self.assertTrue(page_with_rows.empty_panel.isHidden())
         self.assertFalse(page_with_rows.chart.isHidden())
 
-    # -- P3 parity: failed toggle, export CSV, import ZIP -----------------------
+    # -- failed toggle, export CSV, import ZIP -----------------------
     def test_failed_toggle_filters(self):
         stub = StubWindow(self.project)
         page = self.make_page(stub)

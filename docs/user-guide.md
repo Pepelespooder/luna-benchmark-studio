@@ -270,17 +270,4 @@ Launcher motion pauses while a benchmark is running.
 
 The app uses the supplied `assets/luna-asset-sheet.png` for the Home banner, Windows icon, navigation icons, kit chooser, first-run splash, and empty Results view. The charts display recorded data separately from the Results illustration.
 
-### Original banner
-
-The built-in ImageGen tool generated `assets/lunar-orbit.png` from this prompt.
-
-> Use case: photorealistic-natural.
-> Create a 3:1 landscape background banner for a desktop PC benchmark dashboard.
-> Cinematic realistic lunar orbit seen from space.
->
-> A large, cratered waxing crescent moon on the far right at about 80 percent of the image width, centered vertically, lit by a cool blue-white rim.
-> Indigo-black skies, a few subtle stars, and understated cold blue atmospheric haze around the moon.
->
-> Left half almost uniformly dark navy with generous negative space for high-contrast overlay text.
-> Crisp lunar surface details. Dark lower edge.
-> No graphics, no interface, no text, no logos, no watermark.
+The original lunar banner (`assets/lunar-orbit.png`) was created with OpenAI ImageGen.

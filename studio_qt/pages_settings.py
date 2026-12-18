@@ -11,7 +11,7 @@ The window object supplies ``state`` (projects.json dict), ``project``
 (active project dict), ``save()``, ``show_page(name)``,
 ``set_status(text)``, ``theme_name`` and optionally
 ``apply_theme(name=None)``, so the page works against both the real
-shell (W1) and a plain stub in tests. This module imports only
+shell and a plain stub in tests. This module imports only
 ``bench_core``, ``bench_theme``, PySide6 and the standard library;
 ``studio_qt.theme`` is consulted lazily and guarded, and no Tk module
 (benchdesk) is imported, so the page loads offscreen with no display.
@@ -165,7 +165,7 @@ class SettingsPage(QWidget):
     replaces benchdesk's editor_view capture across re-renders, and
     per-theme contrast warnings are not shown because they live in
     benchdesk registries this module must not import. The update
-    channel combo from W4 is kept next to the Include prereleases
+    channel combo is kept next to the Include prereleases
     checkbox; both controls write the same normalized state key.
     """
 
@@ -251,7 +251,7 @@ class SettingsPage(QWidget):
         # The groups are taller than the window at minimum sizes;
         # without a scroll area the layout compresses rows into each
         # other (clipped edits, overlapping labels). Order follows
-        # benchdesk settings() with the W4 groups kept below: Output
+        # benchdesk settings() with these groups: Output
         # and tools, Studio preferences, Kit file, Project, Custom
         # themes.
         content = QWidget()
@@ -374,7 +374,7 @@ class SettingsPage(QWidget):
     def _build_preferences_group(self):
         # benchdesk settings() preferences card: Automatic updates,
         # Include prereleases and Animate launcher checkboxes with
-        # Check for updates on the right. The W4 update-channel combo
+        # Check for updates on the right. The update-channel combo
         # is kept below the checkboxes; both channel controls write
         # the same normalized state key through _store_update_channel.
         group = QGroupBox("Studio preferences")
@@ -998,7 +998,7 @@ class SettingsPage(QWidget):
 
         Primary source is bench_theme.list_custom_themes (the same
         discovery benchdesk uses). studio_qt.theme is only consulted
-        when that helper is unavailable, so a future W1 helper can
+        when that helper is unavailable, so a future Qt helper can
         never change this page's data shape underneath it.
         """
         lister = getattr(bench_theme, "list_custom_themes", None)

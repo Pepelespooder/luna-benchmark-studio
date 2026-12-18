@@ -39,7 +39,7 @@ The 43-test count above is stale. It described `tests.test_studio` only, at the 
 
 At the 2026-12-17 audit, `tests/` held 92 test methods in total. They are spread across `tests/test_studio.py` and `tests/test_scroll.py`. The original entry above is preserved unchanged for history.
 
-## Errata — 2026-12-17 (cleanup bitelet)
+## Errata — 2026-12-17
 
 The 92-test count above is stale too. At the 2026-12-17 cleanup on base
 `acba0df`, the full suite held 191 test methods (192 with the new

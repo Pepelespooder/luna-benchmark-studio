@@ -1,254 +1,124 @@
 # Luna Bench
 
-The [Python Studio guide](PYTHON-STUDIO.md) covers the Qt and Tk launchers, tests and packaging retained in this checkout.
+Luna Bench is a Windows desktop app for comparing game builds. Queue benchmarks,
+watch FPS and VRAM during a run, then compare average FPS, 1% lows and 0.1% lows
+against a baseline.
 
-Luna Bench (`bench-studio-rs`) is a Tauri 2 / Rust desktop application for
-Windows with a WebView2 frontend. It manages benchmark builds, runs
-FairBench and standard benchmark kits in sequence, streams live telemetry
-while a run is in progress, and lets you inspect the verified results when
-the run completes.
+[Launch](#launch) · [Run a benchmark](#run-a-benchmark) · [Themes](#themes) · [Develop Studio](#develop-studio) · [Python Studio](PYTHON-STUDIO.md)
 
-> **Naming:** the display name is **Luna Bench** (see `productName` / window
-> title in [src-tauri/tauri.conf.json](src-tauri/tauri.conf.json)). The
-> repository and Rust crate keep the earlier name `bench-studio-rs` /
-> `bench-studio`, and the on-disk data directory is deliberately preserved
-> as `%LOCALAPPDATA%\Benchmark Studio\` so existing `projects.json`, kits
-> and history keep working. Only the display branding changed.
+## Launch
 
-## What it does
+Benchmark runs require **Windows 10 or 11** and **Microsoft Edge WebView2**.
+PresentMon captures frame timing on NVIDIA, AMD and Intel GPUs. Windows may
+ask for administrator access during capture.
 
-- **Manage builds** — register benchmark builds/kits, their paths and
-  profiles in `projects.json`, and pick the active build.
-- **Run benchmarks** — dispatch FairBench kits (`run_fairbench.ps1`) or
-  standard kits, one run at a time or as an ordered multi-build queue.
-- **Stream telemetry live** — runner stdout/stderr and FPS/VRAM telemetry
-  are forwarded to the UI over Tauri events as they happen.
-- **Verify and inspect results** — completed runs are auto-imported from
-  their result ZIPs; gate receipts (G1–G4 + Item 5) and
-  `results_screen.json` metrics are shown in the Results and Gates & Logs
-  views. Crashed or timed-out runs are quarantined under `failed_runs/`
-  instead of being silently dropped.
+If you have a packaged copy, open Luna Bench. To launch from source, install
+Rust with Cargo, the Visual Studio C++ build tools and the Windows SDK.
+Run this command from the repository root.
 
-## Requirements
-
-- **Running benchmarks:** Windows 10 or Windows 11 (WebView2, ETW /
-  PresentMon capture and the `taskkill` process-tree handling are
-  Windows-specific).
-- **Development:** Rust (Cargo), Node.js (only used for the
-  `node --check ui/app.js` syntax check — there is no npm build step; the
-  frontend in `ui/` is served as static files), and optionally the Tauri
-  CLI (`cargo tauri`) for `dev`/`build` commands.
-
-## Architecture / Process Flow
-
-![Luna Bench end-to-end architecture workflow: UI layer, Rust IPC, runner & director, completion & ZIP pull, output & dashboard](docs/architecture.png)
-
-The pipeline has five stages:
-
-### Stage 1 — UI Layer (WebView2)
-
-The static frontend in `ui/` (`index.html`, `app.js`, `styles.css`) provides:
-
-- **Benchmarks** — builds list and run controls.
-- **Queue** — multi-build order and per-item states for sequential runs.
-- **Results** — metrics and run history for imported results.
-- **Gates & Logs** — the 4-gate verification view plus live/failed logs.
-- **Director** — recorded-timeline (`fairbench_director`) manager, including
-  Record Mode.
-- **Settings** — paths, defaults, profiles and appearance.
-
-**Theme Plugins:** drop-in `themes/*.json` files inject custom CSS
-variables at runtime (see `load_themes()` in
-[src-tauri/src/lib.rs](src-tauri/src/lib.rs) and the theme variables at the
-top of [ui/styles.css](ui/styles.css)). Settings → *Open Themes Folder*
-opens the folder; drop a theme JSON in and it appears in the theme picker —
-no rebuild needed.
-
-### Studio desktop controls
-
-See [Building a theme pack](docs/tauri-themes.md) for per-page layouts, custom artwork, button states and the Relay example.
-
-Use Settings → Appearance to switch themes. **Set as default** pins the startup theme
-in this desktop profile. **Clear default** resumes using the last saved theme.
-The nine Studio packs share artwork with Qt in `assets/themes/`. Cargo stages
-the PNGs under `ui/studio-art/` when building. Edit the source artwork
-in `assets/themes/` and keep generated copies out of Git.
-
-A custom pack can set `headerImage`, `loadingImage` and `loadingCaption` alongside
-`backgroundImage`. Relative image paths resolve from the themes folder.
-Use `--cta-gradient` and `--cta-text` in `vars` for primary button colors.
-A custom pack with a bundled ID takes precedence.
-
-Ctrl+Shift+Page Up and Ctrl+Shift+Page Down cycle through installed themes.
-Ctrl+1 through Ctrl+4 open Benchmarks, Builds, Results and Settings.
-Ctrl+F focuses search on Builds. In Results, select a baseline to compare
-average FPS and low percentiles on a shared scale. Use matching presets
-and hardware for meaningful comparisons.
-
-Run `cargo test --locked -p bench-studio` and `node --test tests/studio-ui.test.cjs`
-to check the Tauri integration. The Linux shell can display host information.
-Benchmark execution and elevated capture still use Windows tools.
-
-### Stage 2 — Rust IPC (`src-tauri`)
-
-The Rust backend bridges the UI and the runner:
-
-- `invoke()` commands and Tauri 2 events (`run:log`, `run:status`,
-  `run:telemetry`, `run:completed`) connect the WebView2 UI to the backend.
-- **State Manager** — reads/writes `projects.json` (builds, settings,
-  active project, theme) and assembles the state snapshot sent to the UI.
-- **Queue Runner** — dispatches queued builds one at a time, in order.
-- **`spawn_run()`** — spawns the kit runner as a child process via
-  `tokio::process`, piping stdout/stderr back as events.
-- **Abort Controller** — stops an active run by killing the whole process
-  tree (`taskkill`).
-
-### Stage 3 — Runner & Director
-
-For FairBench kits, `spawn_run()` launches `run_fairbench.ps1`, which plays
-four passes in order:
-
-```text
-pass0_prologue → pass1_save1 → pass2_save2 → pass3_city
+```powershell
+cargo run --locked -p bench-studio
 ```
 
-During the run the script drives `fairbench_director.dll` over the named
-pipe `\\.\pipe\fairbench_director`. The director plays back recorded
-splines (no clipping), cycles the weather, fires seeded
-explosions/firefights and follows pedestrian traffic cars so every run
-follows the same deterministic timeline. If the pipe does not answer
-within **80 ms**, the runner falls back to the **Standard Input Loop**
-(`input_fallback`) so a missing/slow director never stalls the benchmark.
+The desktop interface also runs on Linux for development. Benchmark capture
+and process control depend on Windows.
 
-Standard kits (no `run_fairbench.ps1` in the kit root) skip the director
-and use the standard input loop directly.
+For the Qt and Tk versions, see the [Python Studio guide](PYTHON-STUDIO.md#download-and-run).
 
-### Stage 4 — Completion & ZIP Pull
+## Run a benchmark
 
-**Success path:**
+1. **Choose a kit.** Select the active kit in the sidebar or use **Add kit**
+   to register a kit folder.
+2. **Find a build.** Open **Builds** to search the catalog or import a local
+   executable or folder.
+3. **Set up the queue.** In **Benchmarks**, use **Add build** to add the first entry to an
+   empty queue. Reorder entries with **Up** and **Down**, or pause entries
+   you want to skip.
+4. **Start the run.** Choose **Run Selected** or **Run Queue**. Follow the
+   current scene, elapsed time and FPS in **Live Run Status**. The **Live
+   Console** shows runner output.
+5. **Compare results.** In **Results**, select a completed run and choose a
+   **Baseline**. Use the same hardware, preset and capture settings for both
+   runs so the comparison reflects the build change.
 
-1. The runner prints `FAIRBENCH_ZIP=<path>` on stdout.
-2. The result archive is written atomically: `<name>.zip.tmp` is renamed
-   to `<name>.zip` and a `<name>.ready` marker is dropped next to it.
-3. Luna Bench sees the marker, **verifies and auto-imports** the ZIP
-   (extracting `results_screen.json`, the gate receipt and screenshots
-   into the results store) and refreshes the UI.
+Luna Bench imports completed result archives automatically. For a failed run
+or an unexpected result, open **Gates & Logs** to review the runner output
+and FairBench verification checks. Partial runs are kept under `failed_runs/`.
 
-**Failure path:** if the run is cancelled/crashes, the runner prints
-`FAIRBENCH_CANCELLED=<run_id>` and the partial output is quarantined under
-`failed_runs/<run_id>/` (TDR / crash quarantine) for post-mortem, instead
-of being imported as a result.
+### FairBench and Director
 
-### Stage 5 — Output & Dashboard
+FairBench runs four passes in order, from the prologue through two save
+points to the city route. Use **Director** to record and manage playback
+timelines. If Director is unavailable, the runner falls back to standard
+input playback. See the [FairBench kit guide](assets/fairbench-kit/README.md)
+and [Director guide](assets/fairbench-kit/director/README.md) for setup.
 
-Imported runs land in the dashboard as:
+## Themes
 
-- **`results_screen.json`** — Average FPS, 1% / 0.1% Lows, run Time and
-  system Specs for the run.
-- **G1–G4 + Item 5 Gate Receipt** — Pipelines, RT Geometry, Present Sync,
-  Loops/Mesh, and FG (frame generation) checks that decide whether a
-  result is trustworthy.
-- **Live Telemetry Engine** — during a run, `run:log` / `run:telemetry`
-  events stream into the UI, and the **State Auto-Refresh & Live Telemetry
-  Loop** feeds state changes back into the UI so Benchmarks, Queue,
-  Results, Gates & Logs and the live console stay current without manual
-  refreshes.
+Open **Settings → Appearance** to choose a theme. **Set as default** pins
+the startup theme. **Clear default** returns to the last theme you used.
 
-## GPU & Kit Compatibility
+To install a pack, choose **Open Themes Folder**, copy the JSON file and its
+artwork folder there, then click **Refresh**. The [theme pack guide](docs/tauri-themes.md)
+covers page artwork, navigation icons, button states and loading screens.
+The [Relay example](examples/themes/relay.json) includes [matching artwork](examples/themes/relay/).
 
-- **Windows 10/11 only** for running benchmarks (ETW capture, WebView2 and
-  process-tree control are Windows technologies).
-- Frame pacing is captured with **Intel PresentMon**, which is
-  multi-vendor: the same capture path works for **NVIDIA, AMD and Intel**
-  GPUs.
-- Vendor probing is guarded so a missing tool never blocks a run:
-  `nvidia-smi` is only called after checking it exists
-  (`Get-Command nvidia-smi`), `amd-smi` calls time out after **2 s**, and
-  when a vendor tool is absent or returns nothing usable the app falls
-  back to Windows-reported GPU data (the `.value`-aware parsing of
-  `amd-smi`/counter output, then the Windows registry
-  `HardwareInformation.qwMemorySize` VRAM value).
+## Keyboard shortcuts
 
-## No-UAC / Dry-Run Mode
+| Shortcut | Action |
+| --- | --- |
+| Ctrl + 1 / 2 / 3 / 4 | Open Benchmarks, Builds, Results or Settings, respectively |
+| Ctrl + F | Focus the catalog search in Builds |
+| Ctrl + Shift + Page Up / Page Down | Switch to the previous or next theme |
 
-Real runs capture ETW/PresentMon telemetry and therefore normally need
-elevation. The no-ETW path is **opt-in only** — pass `-AllowNoEtw` style
-behaviour explicitly, either per-process:
+## Files and settings
+
+| Location | Contents |
+| --- | --- |
+| `%LOCALAPPDATA%\Benchmark Studio\` | Project settings in `projects.json`, imported results and backgrounds |
+| `themes\` beside the executable | Installed theme packs |
+| `~/.local/share/benchmark-studio/` | Development data on Linux when `LOCALAPPDATA` is unset |
+
+## Develop Studio
+
+The [Rust backend](src-tauri/src/lib.rs) manages projects, runs the queue
+and streams telemetry to the [Tauri 2 frontend](ui/). The frontend uses
+static HTML, CSS and JavaScript. Cargo stages bundled artwork from
+[assets/themes/](assets/themes/) into `ui/studio-art/` during the build.
+Edit the source artwork and keep generated copies out of Git.
+
+[View the architecture diagram](docs/architecture.png)
+
+### Checks
+
+Run these from the repository root. The frontend checks require Node.js.
+There is no npm build step.
+
+```powershell
+cargo check --locked -p bench-studio
+cargo test --locked -p bench-studio
+node --check ui/app.js
+node --check ui/studio.js
+node --test tests/studio-ui.test.cjs
+```
+
+### FairBench smoke test
+
+To test the run workflow without requiring ETW capture, launch Luna Bench
+from a PowerShell session with the following setting. The benchmark still
+runs. Use normal capture for performance comparisons.
 
 ```powershell
 $env:BENCH_ALLOW_NO_ETW = "1"
+cargo run --locked -p bench-studio
+Remove-Item Env:BENCH_ALLOW_NO_ETW
 ```
 
-or per project in `projects.json`:
+For a single project, set `"allow_no_etw": true` in its `projects.json`
+entry. The runner also accepts `"dry_run": true` as an alias.
 
-```jsonc
-{
-  "allow_no_etw": true
-  // `"dry_run": true` is accepted as an alias
-}
-```
+### Build a release
 
-With either set, `spawn_run()` adds `-AllowNoEtw` to the runner command
-line and the run proceeds without ETW capture (useful for dry runs and
-pipeline smoke tests). Unset (the default), runs capture ETW/PresentMon as
-normal.
-
-## Data Paths & Themes
-
-| What | Where |
-|---|---|
-| App state (`projects.json`: builds/kits, settings, active project) | `%LOCALAPPDATA%\Benchmark Studio\projects.json` |
-| Imported result artefacts / backgrounds | `%LOCALAPPDATA%\Benchmark Studio\` (`backgrounds\`, extracted results) |
-| Theme plugins (`themes/*.json` drop-ins) | `themes\` next to the Luna Bench executable — use Settings → *Open Themes Folder* (this is where the app loads/seed theme files from) |
-| Frontend sources | [`ui/`](ui/) (`index.html`, `app.js`, `styles.css`) |
-| Rust backend | [`src-tauri/`](src-tauri/) (`src/lib.rs`, `tauri.conf.json`) |
-| Bundled wallpaper asset | [`assets/gta-vi-wallpaper.png`](assets/gta-vi-wallpaper.png) |
-
-On non-Windows hosts the data directory falls back to
-`~/.local/share/benchmark-studio` (development only — benchmark runs
-require Windows).
-
-## Development & Build
-
-From the repository root (`bench-studio-rs`):
-
-```powershell
-# Rust type/borrow check (workspace root Cargo.toml includes src-tauri)
-cargo check
-
-# Frontend syntax check (no bundler; plain JS/CSS/HTML in ui/)
-node --check ui/app.js
-
-# Dev run with the Tauri CLI (requires: cargo install tauri-cli)
-cargo tauri dev
-
-# Release build with the Tauri CLI
-cargo tauri build
-```
-
-Without the Tauri CLI, `cargo run -p bench-studio` builds and launches the
-same app (the `ui/` frontend is embedded via `frontendDist` in
-[tauri.conf.json](src-tauri/tauri.conf.json)). `cargo check` and
-`node --check ui/app.js` should both pass clean before committing.
-
-## Repository Layout
-
-```text
-bench-studio-rs/
-├── README.md                  # this file
-├── Cargo.toml                 # workspace (member: src-tauri)
-├── docs/
-│   └── architecture.png       # end-to-end workflow diagram (above)
-├── assets/
-│   └── gta-vi-wallpaper.png   # bundled background asset
-├── ui/                        # WebView2 frontend (static, no build step)
-│   ├── index.html
-│   ├── app.js
-│   └── styles.css             # theme-plugin CSS variables live here
-└── src-tauri/                 # Tauri 2 / Rust backend
-    ├── Cargo.toml             # crate: bench-studio
-    ├── tauri.conf.json        # productName/title: Luna Bench
-    └── src/
-        ├── main.rs
-        └── lib.rs             # State Manager, Queue Runner, spawn_run, IPC
-```
+With the Tauri 2 CLI installed, use `cargo tauri dev` for development or
+`cargo tauri build` to create a release package. The [Tauri configuration](src-tauri/tauri.conf.json)
+defines the application name, windows and frontend location.

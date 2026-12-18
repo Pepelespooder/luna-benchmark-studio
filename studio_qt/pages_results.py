@@ -1,4 +1,4 @@
-"""Results page for the PySide6 Studio shell (Qt bitelets W3 + P3).
+"""Results page for the PySide6 Studio shell.
 
 Layout mirrors the Tk results page in ``benchdesk.py``
 (``result_page``, ``update_results``, ``render_gate_summary``,
@@ -87,7 +87,7 @@ GATE_FIELDS = (
 )
 FAIR_FIELDS = ("consoleValuesHeld", "restored", "ranOnOwnSettings", "findings", "imageDetail")
 # Cyberpunk results screen colors: benchdesk render_results_screen uses
-# a #080A16 card with #00F0FF heading/border; P3 pins the panel to the
+# a #080A16 card with #00F0FF heading/border; Qt uses the
 # darker #05060f background with a #19d3da border (same cyan family).
 SCREEN_BG = "#05060f"
 SCREEN_FG = "#00F0FF"
@@ -1184,7 +1184,7 @@ class ResultsPage(QWidget):
         benchdesk opens a dialog listing cancelled FairBench folders
         (``core.fairbench_failed_runs``); the Qt page instead filters
         the records table to failed/crashed/cancelled runs and reports
-        the count through the window status, per the P3 scope.
+        the count through the window status.
         """
         self._failed_only = not self._failed_only
         button = getattr(self, "failed_button", None)
@@ -1255,7 +1255,7 @@ class ResultsPage(QWidget):
         self._notify_status("Result ZIP imported")
         return True
 
-    # -- details pane HTML (kept from W3) --------------------------------------
+    # -- details pane HTML --------------------------------------
     def _details_html(self, record):
         if record is None:
             text = NO_MATCH_TEXT if self.records else EMPTY_TEXT

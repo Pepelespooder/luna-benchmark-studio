@@ -1,20 +1,8 @@
 # Module split plan — `bench_core.py` and `benchdesk.py`
 
-Status: planned. Seam 1 was attempted in Phase D; see the Phase D entry in
-the local coding standards record for the recorded result.
-
-This plan follows the Large workflow in the supplied CodingStandards.
-One seam lands at a time. A later seam starts only after the earlier seam
-passes its verification below.
-
-## Owner, order, and approval
-
-- Accountable approver for each seam: the project owner, as maintainer of
-  this solo project.
-- Worker scope in Phase D: inventory, this plan, and seam 1 only.
-- Order is fixed from safest to riskiest. Do not reorder without recording
-  why in the local coding standards record.
-- Each seam is one revertible changeset. Prefer one commit per seam.
+This proposal groups related functions into modules while preserving the
+existing imports used by the desktop app and tests. The line numbers below
+describe the original inventory and may change as the code evolves.
 
 ## Inventory — `bench_core.py` (4852 lines)
 
@@ -110,8 +98,7 @@ Existing small modules stay as they are: `bench_art.py` (440 lines),
    shows the build cannot see the new module. Record the proof.
 5. Update the static-compliance test in the same seam if a named target
    moves. Do not weaken its line, loop, or recursion assertions.
-6. Keep historical notes in `docs/history/`. Put the seam record in
-   the local coding standards record.
+6. Keep historical notes in `docs/history/`.
 
 ## Seam order, safest to riskiest
 
@@ -137,8 +124,8 @@ Seam 1 is the version trio at `bench_core.py` lines 3811–3834.
 - The three functions use only `re` from the standard library.
 - They read no file, no global path, and no Tk state.
 - `version_key` calls `parse_semver`. No test patches either name, so
-  the new module-internal call changes no observed behavior. Record this
-  narrowing in the Phase D entry so a future patch site is not surprised.
+  the new module-internal call changes no observed behavior. Future tests should
+  patch `parse_semver` in the module where `version_key` looks it up.
 - `bench_core` gains one import that re-exports the three names.
   `core.parse_semver` and the other two keep working for `benchdesk`
   and for tests.
@@ -154,7 +141,7 @@ Run each item and record the observed result. Do not claim a check that
 was not run.
 
 1. Baseline first: run the full suite before the seam edit and record
-   the counts. Phase C baseline on Linux is 92 run, OK, skipped=4.
+   the counts. Original baseline on Linux is 92 run, OK, skipped=4.
 2. Compile: `python -m py_compile` over `bench*.py`, `tests/*.py`,
    `tools/*.py`, and `Benchmark Studio.spec`.
 3. Diff hygiene: `git diff --check`.

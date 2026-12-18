@@ -1,4 +1,4 @@
-"""Offscreen Qt tests for HomePage (queue engine) and BuildsPage (P2).
+"""Offscreen Qt tests for HomePage (queue engine) and BuildsPage.
 
 HomePage now hosts the hero/specs/run card plus the Run Queue engine
 moved from the former BuildsPage (add/remove/move/pause, editor

@@ -1,6 +1,6 @@
 """Offscreen tests for the PySide6 Settings page (studio_qt).
 
-Uses a stub window exposing the fixed W4 contract (state, project,
+Uses a stub window exposing the settings interface (state, project,
 save(), show_page(), set_status(), theme_name, apply_theme()) and a
 temporary core.DATA, so no display or real save file is involved.
 Skips cleanly when PySide6 is not installed.
@@ -31,7 +31,7 @@ except ImportError:
 
 
 class StubWindow:
-    """Minimal stand-in for the W1 shell window."""
+    """Minimal stand-in for the Qt shell window."""
 
     def __init__(self, project, state):
         self.project = project
@@ -274,7 +274,7 @@ class SettingsPageTests(unittest.TestCase):
         self.assertTrue(any("Reloaded custom themes (1)" in text
                             for text in window.statuses))
 
-    # -- P4: Output and tools -------------------------------------------
+    # -- Output and tools -------------------------------------------
 
     def test_group_order(self):
         _window, page = self.make_page()
@@ -336,7 +336,7 @@ class SettingsPageTests(unittest.TestCase):
         self.assertTrue(logs.is_dir())
         self.assertEqual(opener.call_args.args[0].toLocalFile(), str(logs))
 
-    # -- P4: Studio preferences -----------------------------------------
+    # -- Studio preferences -----------------------------------------
 
     def test_include_prereleases_toggles_update_channel(self):
         window, page = self.make_page()
@@ -411,7 +411,7 @@ class SettingsPageTests(unittest.TestCase):
         self.assertIn("Could not check for app updates", dialog_text)
         self.assertIn("network down", dialog_text)
 
-    # -- P4: Kit file editor --------------------------------------------
+    # -- Kit file editor --------------------------------------------
 
     def _make_custom_kit_page(self, content):
         kit_dir = self.data_dir / "kit"

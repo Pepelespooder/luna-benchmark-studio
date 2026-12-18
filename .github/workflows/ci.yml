@@ -51,8 +51,6 @@ jobs:
         if: matrix.python-version == '3.12'
         run: 'ruff check bench*.py tests/*.py tools/*.py'
 
-      # Blocking: the 3 former pre-existing failures are fixed (see the
-      # 2026-12-17 fix entry in the local coding standards record).
       - name: Run tests
         run: "xvfb-run python -m unittest discover -s tests"
 
