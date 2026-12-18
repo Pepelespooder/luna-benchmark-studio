@@ -6,6 +6,23 @@ against a baseline.
 
 [Launch](#launch) · [Run a benchmark](#run-a-benchmark) · [Themes](#themes) · [Develop Studio](#develop-studio) · [Python Studio](PYTHON-STUDIO.md)
 
+## Screenshots
+
+Luna Moonrise with sample benchmark data.
+
+<table>
+<tr>
+  <td width="33%" align="center"><picture><img src="docs/screenshots/tauri/benchmarks.png" alt="Run queue and live console" width="100%"></picture><br>Benchmarks</td>
+  <td width="33%" align="center"><picture><img src="docs/screenshots/tauri/builds.png" alt="Build catalog and build history" width="100%"></picture><br>Builds</td>
+  <td width="33%" align="center"><picture><img src="docs/screenshots/tauri/results.png" alt="FPS chart comparing Demo C with Demo A" width="100%"></picture><br>Results</td>
+</tr>
+<tr>
+  <td width="33%" align="center"><picture><img src="docs/screenshots/tauri/gates.png" alt="Verification checks and failed runs" width="100%"></picture><br>Gates &amp; Logs</td>
+  <td width="33%" align="center"><picture><img src="docs/screenshots/tauri/director.png" alt="Recorded timelines and playback settings" width="100%"></picture><br>Director</td>
+  <td width="33%" align="center"><picture><img src="docs/screenshots/tauri/settings.png" alt="Paths, capture settings and theme controls" width="100%"></picture><br>Settings</td>
+</tr>
+</table>
+
 ## Launch
 
 Benchmark runs require **Windows 10 or 11** and **Microsoft Edge WebView2**.
