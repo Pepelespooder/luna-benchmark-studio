@@ -28,6 +28,10 @@
 #   and mss.mss()/mss.tools.to_png, and the spec lists both as
 #   hidden imports. Latest inspected: pynput 1.8.2, mss 10.2.0 (its
 #   wheel still exports mss.mss and mss.tools.to_png).
+# - PySide6: used only by the Qt preview app (studio_qt/, entry
+#   benchdesk_qt.py); the Tk app does not import it. The >=6.12 floor
+#   is the version proven in an isolated venv (6.12.1 installed and
+#   smoke-tested offscreen); <7 is the preventive next-major cap.
 
 [build-system]
 requires = ["setuptools>=61"]
@@ -43,6 +47,7 @@ dependencies = [
     "Pillow>=10.0,<14",
     "pynput>=1.7,<2",
     "mss>=9.0,<11",
+    "PySide6>=6.12,<7",
 ]
 
 # Development tools only; not needed to run the app from source.
