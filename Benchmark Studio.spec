@@ -57,8 +57,6 @@ if windows:
         ],
     )
 
-# Shared by the Tk build below and the Qt preview build (second
-# target at the end of this file); both ship the same assets.
 assets_datas = [("assets/activity-bench-kit.zip", "assets"), ("assets/activity-builds.json", "assets"),
                 ("assets/fairbench-kit", "assets/fairbench-kit"),
                 ("assets/luna-asset-sheet.png", "assets"),
@@ -96,36 +94,6 @@ with TemporaryDirectory(prefix="luna-icon-") as temporary:
         analysis.binaries,
         analysis.datas,
         name="Benchmark Studio" if windows else "luna-benchmark-studio",
-        strip=False,
-        upx=False,
-    )
-    # Qt preview build (studio_qt/, entry benchdesk_qt.py), built
-    # alongside the Tk target above. PyInstaller's PySide6 hook
-    # collects Qt plugins automatically, so hiddenimports stays
-    # empty. Release asset names/flows are unchanged until cutover:
-    # the release workflows package only the Tk folder above.
-    qt_analysis = Analysis(
-        ["benchdesk_qt.py"],
-        datas=assets_datas,
-        hiddenimports=[],
-    )
-    qt_python_archive = PYZ(qt_analysis.pure)
-    qt_exe = EXE(
-        qt_python_archive,
-        qt_analysis.scripts,
-        exclude_binaries=True,
-        name="Benchmark Studio Qt" if windows else "luna-benchmark-studio-qt",
-        icon=str(icon_path) if windows else None,
-        version=version_info,
-        uac_admin=False,
-        console=False,
-        upx=False,
-    )
-    qt_coll = COLLECT(
-        qt_exe,
-        qt_analysis.binaries,
-        qt_analysis.datas,
-        name="Benchmark Studio Qt" if windows else "luna-benchmark-studio-qt",
         strip=False,
         upx=False,
     )

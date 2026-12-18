@@ -117,10 +117,6 @@ For Linux source setup and the standalone Linux binary, see [Linux](#linux) abov
 
 Run the regression suite with `python -m unittest discover -s tests`.
 
-### Qt app (preview)
-
-A Qt preview of the app lives in `studio_qt/` with entry point `benchdesk_qt.py` at the repository root. The Tk app above remains the default until a planned cutover. Install its dependency with `pip install PySide6`, or install the whole runtime set from the checkout with `pip install .`, then run `python benchdesk_qt.py`. To run its foundation tests without a display, use `QT_QPA_PLATFORM=offscreen python -m unittest tests.test_qt_foundation`.
-
 Where to work:
 
 - Desktop entry point, pages, and job coordination: [`benchdesk.py`](../benchdesk.py)
@@ -270,4 +266,4 @@ Launcher motion pauses while a benchmark is running.
 
 The app uses the supplied `assets/luna-asset-sheet.png` for the Home banner, Windows icon, navigation icons, kit chooser, first-run splash, and empty Results view. The charts display recorded data separately from the Results illustration.
 
-The original lunar banner (`assets/lunar-orbit.png`) was created with OpenAI ImageGen.
+The original lunar banner (`assets/lunar-orbit.png`), eight theme backgrounds, banner sheet and Emerald Terminal header were created with OpenAI ImageGen. Moonrise uses the owner-supplied theme and character artwork. Its Results and Settings illustrations were generated from supplied artwork.

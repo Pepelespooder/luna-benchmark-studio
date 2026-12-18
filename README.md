@@ -40,17 +40,18 @@ cargo run --locked -p bench-studio
 The desktop interface also runs on Linux for development. Benchmark capture
 and process control depend on Windows.
 
-For the Qt and Tk versions, see the [Python Studio guide](PYTHON-STUDIO.md#download-and-run).
+For the legacy Tk application, see the [Python Studio guide](PYTHON-STUDIO.md#download-and-run).
 
 ## Run a benchmark
 
-1. **Choose a kit.** Select the active kit in the sidebar or use **Add kit**
-   to register a kit folder.
+1. **Choose a kit.** Select a project in the sidebar or use **Add kit** to register
+   a kit folder. Choose Standard or FairBench in **Benchmarks**.
 2. **Find a build.** Open **Builds** to search the catalog or import a local
    executable or folder.
 3. **Set up the queue.** In **Benchmarks**, use **Add build** to add the first entry to an
    empty queue. Reorder entries with **Up** and **Down**, or pause entries
-   you want to skip.
+   you want to skip. Use **Apply to selected** to set profiles and test kits
+   for selected rows.
 4. **Start the run.** Choose **Run Selected** or **Run Queue**. Follow the
    current scene, elapsed time and FPS in **Live Run Status**. The **Live
    Console** shows runner output.
@@ -58,7 +59,11 @@ For the Qt and Tk versions, see the [Python Studio guide](PYTHON-STUDIO.md#downl
    **Baseline**. Use the same hardware, preset and capture settings for both
    runs so the comparison reflects the build change.
 
-Luna Bench imports completed result archives automatically. For a failed run
+Luna Bench imports completed result archives automatically. Use **Import ZIP**
+to add a saved result. Set a **ZIP output folder** to copy new archives to
+a separate folder after each run. **Export CSV** saves the run history, and
+**Save graph** saves the selected FPS comparison as a PNG. Both exports
+are written to the app data folder under `exports/`. For a failed run
 or an unexpected result, open **Gates & Logs** to review the runner output
 and FairBench verification checks. Partial runs are kept under `failed_runs/`.
 

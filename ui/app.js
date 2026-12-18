@@ -165,9 +165,32 @@
     return await window.__TAURI__.core.invoke(cmd, args);
   }
 
+  async function choosePath(kind, label) {
+    try {
+      if (isTauri()) {
+        const result = await tauriInvoke("pick_local_path", { kind });
+        if (result?.supported) return result.path || null;
+      }
+      return window.prompt(label)?.trim() || null;
+    } catch (error) {
+      toast(String(error));
+      return null;
+    }
+  }
+
   function tauriBridge() {
     return {
       get_state: async () => await tauriInvoke("load_project_state"),
+      select_project: async (index) => await tauriInvoke("select_project", { index }),
+      duplicate_queue: async (ids) => await tauriInvoke("duplicate_queue", { ids }),
+      edit_queue: async (ids, profile, kit) => await tauriInvoke("edit_queue", { ids, profile, kit }),
+      save_comparison_png: async (image) => await tauriInvoke("save_comparison_png", { image }),
+      export_results_csv: async () => await tauriInvoke("export_results_csv"),
+      import_result_zip: async () => {
+        const path = await choosePath("zip", "Benchmark result ZIP path");
+        if (!path?.trim()) return null;
+        return await tauriInvoke("import_result_zip", { path: path.trim() });
+      },
       set_test_kit: async (label) => await tauriInvoke("save_project_settings", { payload: { test_kit: label } }),
       open_build_folder: async (slug) => await tauriInvoke("open_build_folder", { slug }),
       open_elevated_logs_folder: async () => await tauriInvoke("open_elevated_logs_folder"),
@@ -198,7 +221,7 @@
         } else if (action === "run_selected") {
           const item = (state?.queue || []).find((q) => ids.includes(q.id));
           if (!item) return { ok: false, message: "Select a queued item first." };
-          res = await tauriInvoke("run_selected_build", { slug: item.slug });
+          res = await tauriInvoke("run_queue", { ids });
         } else if (action === "run_queue") {
           res = await tauriInvoke("run_queue");
         } else {
@@ -228,7 +251,7 @@
         return res;
       },
       import_local_build: async (folder = false) => {
-        const path = window.prompt(folder ? "Local build folder path" : "Local .exe path", "");
+        const path = await choosePath(folder ? "folder" : "exe", folder ? "Local build folder path" : "Local .exe path");
         if (!path) return { ok: false, message: "No path entered." };
         const res = await tauriInvoke("import_local_build", { path: path.trim() });
         if (res && res.ok) {
@@ -237,7 +260,7 @@
         return res;
       },
       add_kit: async () => {
-        const path = window.prompt("Kit folder path", "");
+        const path = await choosePath("folder", "Kit folder path");
         if (!path) return { ok: false, message: "No folder entered." };
         const res = await tauriInvoke("add_kit", { path: path.trim() });
         if (res && res.ok) {
@@ -416,9 +439,14 @@
     if (!state) return;
     if (startupTheme) state.settings.theme = startupTheme.id;
 
-    $("#sidebarKit").innerHTML = (state.project.testKitOptions || []).map((label) =>
-      `<option value="${esc(label)}" ${label === state.project.testKit ? "selected" : ""}>${esc(label)}</option>`).join("");
-    $("#sidebarRemoveKit").disabled = false;
+    if (isTauri()) {
+      $("#sidebarKit").innerHTML = (state.projects || []).map((name, index) =>
+        `<option value="${index}" ${index === state.activeProject ? "selected" : ""}>${esc(name)}</option>`).join("");
+    } else {
+      $("#sidebarKit").innerHTML = (state.project.testKitOptions || []).map((label) =>
+        `<option value="${esc(label)}" ${label === state.project.testKit ? "selected" : ""}>${esc(label)}</option>`).join("");
+    }
+    $("#sidebarRemoveKit").disabled = isTauri() && (state.projects || []).length < 2;
     $("#sidebarStatus").textContent = state.status || "Ready";
     renderView();
   }
@@ -865,11 +893,11 @@
       <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(String(row.id)) ? "selected" : ""}">
         <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
         <td class="mono">${esc(row.revision)}</td>
-        <td>${esc(row.testKit)}</td>
+        <td>${esc(row.testKit)}</td><td>${esc(row.profile === "series-x" ? "Series X" : "Series S")}</td>
         <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}</td>
       </tr>`).join("") : "";
     const table = rows.length ? `<div class="table-wrap"><table>
-        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
+        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Profile</th><th>Status</th></tr></thead>
         <tbody>${body}</tbody>
       </table></div>` : `<div class="queue-empty">
         <div class="queue-copy">
@@ -885,6 +913,12 @@
       <h2 class="card-title">Run Queue</h2>
       ${rows.length ? '<p class="card-sub">Select rows to reorder, pause, remove or run.</p>' : ""}
       ${table}
+      ${rows.length && isTauri() ? `<div class="queue-toolbar">
+        <label>Profile <select id="queueProfile"><option value="series-s">Series S</option><option value="series-x">Series X</option></select></label>
+        <label>Test kit <select id="queueKit"><option value="standard">Standard Kit</option><option value="fairbench">FairBench Kit</option></select></label>
+        <button class="btn btn-sm" data-queue-action="edit">Apply to selected</button>
+        <button class="btn btn-sm" data-queue-action="duplicate">Duplicate selected</button>
+      </div>` : ""}
       <div class="queue-toolbar">
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="up">Up</button>
@@ -907,6 +941,11 @@
         const id = row.dataset.queueId;
         if (selectedQueue.has(id)) selectedQueue.delete(id); else selectedQueue.add(id);
         row.classList.toggle("selected", selectedQueue.has(id));
+        const item = state.queue.find(entry => entry.id === id);
+        if (item && $("#queueProfile")) {
+          $("#queueProfile").value = item.profile;
+          $("#queueKit").value = item.testKitKey;
+        }
         updateLiveStrip(state.live);
       };
       row.ondblclick = () => call("queue_action", "run_selected", [row.dataset.queueId]);
@@ -915,6 +954,14 @@
       btn.onclick = () => {
         const ids = Array.from(selectedQueue);
         const action = btn.dataset.queueAction;
+        if (action === "duplicate") {
+          call("duplicate_queue", ids);
+          return;
+        }
+        if (action === "edit") {
+          call("edit_queue", ids, $("#queueProfile").value, $("#queueKit").value);
+          return;
+        }
         if (action === "pause" && !ids.length) {
           toast("Select a queue item first");
           return;
@@ -1152,6 +1199,7 @@
         <div class="results-actions">
           <button class="btn" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
           <button class="btn" data-run-folder="${esc(run.id)}" ${run.zip_path ? `title="${esc(`Show in folder: ${run.zip_path}`)}"` : `title="Open active kit zips folder"`}>Open Results Folder</button>
+          ${isTauri() ? '<button class="btn" id="importResultZip">Import ZIP</button><button class="btn" id="exportResultsCsv">Export CSV</button>' : ""}
           <button class="btn btn-primary" id="exportResultsPng" ${exportAttrs}>Export PNG</button>
         </div>
       </div>`;
@@ -1196,13 +1244,52 @@
   }
 
   let baselineId = "";
-  function comparisonChart(runs, run) {
+  function comparisonData(runs, run) {
     const metrics = [["avgFps", "Average FPS"], ["low1Fps", "1% low"], ["low01Fps", "0.1% low"]];
     const candidates = runs.filter(item => toNum(item.avgFps) !== null);
     const baseline = candidates.find(item => item.id === baselineId && item.id !== run.id);
     const pairs = metrics.map(([key, label]) => ({
       label, actual: toNum(run[key]), reference: toNum(baseline?.[key])
     })).filter(pair => pair.actual !== null && pair.actual >= 0);
+    return { candidates, baseline, pairs };
+  }
+
+  function saveComparison(runs, run) {
+    if (!run) return;
+    const { baseline, pairs } = comparisonData(runs, run);
+    if (!pairs.length) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = 960;
+    canvas.height = 120 + pairs.length * 62;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const scale = Math.max(1, ...pairs.flatMap(pair => [pair.actual, pair.reference || 0]));
+    const colors = getComputedStyle(document.documentElement);
+    ctx.fillStyle = "#121926";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 22px sans-serif";
+    ctx.fillText(runOptionLabel(run), 24, 36, 912);
+    ctx.font = "16px sans-serif";
+    ctx.fillText(baseline ? `Baseline · ${runOptionLabel(baseline)}` : "Frame rate · FPS", 24, 64, 912);
+    pairs.forEach(({label, actual, reference}, index) => {
+      const y = 105 + index * 62;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(label, 24, y + 12);
+      [[actual, "--chart-current", "#8EDBFA"], [reference, "--chart-reference", "#DEABFF"]]
+        .forEach(([value, token, fallback], row) => {
+          if (value === null || value < 0) return;
+          const top = y + row * 20;
+          ctx.fillStyle = colors.getPropertyValue(token).trim() || fallback;
+          ctx.fillRect(165, top, value / scale * 650, 12);
+          ctx.fillText(oneDecimal(value), 830, top + 12);
+        });
+    });
+    call("save_comparison_png", canvas.toDataURL("image/png"));
+  }
+
+  function comparisonChart(runs, run) {
+    const { candidates, baseline, pairs } = comparisonData(runs, run);
     if (!pairs.length) return "";
     const scale = Math.max(1, ...pairs.flatMap(pair => [pair.actual, pair.reference || 0]));
     const options = candidates.filter(item => item.id !== run.id).map(item =>
@@ -1217,6 +1304,7 @@
     }).join("");
     return `<section class="glass-card fps-chart" aria-label="Frame rate comparison">
       <div class="recent-head"><h2>Frame rate · FPS</h2>
+      ${isTauri() ? '<button class="btn btn-sm" id="saveComparison">Save graph</button>' : ""}
       ${options ? `<label>Baseline <select id="baseline"><option value="">None</option>${options}</select></label>` : ""}</div>
       ${bars}</section>`;
   }
@@ -1230,7 +1318,10 @@
       return `<section class="glass-card results-empty">
         <h2>No recorded results yet</h2>
         <p>Complete a benchmark to compare frame rates and review run details.</p>
-        <button class="btn btn-primary" id="openQueue">Open run queue</button>
+        <div class="results-empty-actions">
+          <button class="btn btn-primary" id="openQueue">Open run queue</button>
+          ${isTauri() ? '<button class="btn" id="importResultZip">Import ZIP</button>' : ""}
+        </div>
       </section>`;
     }
     if (!run) {
@@ -1238,6 +1329,7 @@
         <div class="glass-card">
           <h2 class="card-title">Results</h2>
           <p class="card-sub">No FairBench results screen yet.</p>
+          ${isTauri() ? '<button class="btn" id="importResultZip">Import ZIP</button><button class="btn" id="exportResultsCsv">Export CSV</button>' : ""}
           <div class="table-wrap"><table>
             <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
             <tbody>${history.slice().reverse().map((h) => `<tr>
@@ -1364,6 +1456,12 @@
       btn.onclick = () => { selectedPass = btn.dataset.resultTab; renderView(); };
     });
     const runs = resultRuns();
+    const importZip = $("#importResultZip");
+    if (importZip) importZip.onclick = () => call("import_result_zip");
+    const saveGraph = $("#saveComparison");
+    if (saveGraph) saveGraph.onclick = () => saveComparison(runs, selectedRun(runs));
+    const csv = $("#exportResultsCsv");
+    if (csv) csv.onclick = () => call("export_results_csv");
     const exp = $("#exportResultsPng");
     if (exp) exp.onclick = () => {
       const run = selectedRun(runs);
@@ -1639,8 +1737,8 @@
       btn.onclick = () => call("open_kit_folder");
     });
     const setBg = $("#settingsSetBackground");
-    if (setBg) setBg.onclick = () => {
-      const path = window.prompt("Background image path (.png, .jpg, .jpeg, .webp)", "");
+    if (setBg) setBg.onclick = async () => {
+      const path = await choosePath("image", "Background image path (.png, .jpg, .jpeg, .webp)");
       if (!path || !path.trim()) return;
       call("set_background_image", path.trim());
     };
@@ -1774,7 +1872,11 @@
       btn.onclick = () => { current = btn.dataset.view; updateNav(); updateTopbar(); renderView(); };
     });
     const sidebarKit = $("#sidebarKit");
-    if (sidebarKit) sidebarKit.onchange = () => call("set_test_kit", sidebarKit.value);
+    if (sidebarKit) sidebarKit.onchange = async () => {
+      if (!isTauri()) return call("set_test_kit", sidebarKit.value);
+      await call("select_project", Number(sidebarKit.value));
+      sidebarKit.value = String(state.activeProject);
+    };
     const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => call("add_kit");
     const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => call("remove_kit");
     const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => refreshState();

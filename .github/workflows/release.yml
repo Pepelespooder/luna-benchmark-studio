@@ -14,11 +14,6 @@ name: Release
 # plus SHA256SUMS.txt ("<sha256>  <file>" lines), which the updater
 # verifies before installing (bench_core.check_app_update).
 #
-# The Qt preview build (benchdesk_qt.py, second target in
-# "Benchmark Studio.spec") is not packaged or published here yet;
-# wiring it into a release job waits for the Tk-to-Qt cutover so
-# these asset names and flows stay undisturbed until then.
-
 "on":
   push:
     tags:

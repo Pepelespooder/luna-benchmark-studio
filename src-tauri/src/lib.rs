@@ -13,6 +13,7 @@ mod safeguard;
 
 #[derive(Default)]
 struct AppState {
+    run_active: Arc<Mutex<bool>>,
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
     queue_running: Arc<Mutex<bool>>,
@@ -23,6 +24,8 @@ struct AppState {
 
 #[derive(Clone)]
 struct RunContext {
+    run_active: Arc<Mutex<bool>>,
+    selected_ids: Option<Vec<String>>,
     app: AppHandle,
     job_pid: Arc<Mutex<Option<u32>>>,
     job_status: Arc<Mutex<Value>>,
@@ -351,11 +354,11 @@ fn current_theme_id(state: &Value, themes: &[Value]) -> String {
 
 fn sha256_file(path: &Path) -> String {
     let mut hasher = Sha256::new();
-    if let Ok(bytes) = fs::read(path) {
-        hasher.update(&bytes);
-        return format!("{:x}", hasher.finalize());
+    let Ok(mut file) = fs::File::open(path) else { return String::new(); };
+    if std::io::copy(&mut file, &mut hasher).is_err() {
+        return String::new();
     }
-    String::new()
+    format!("{:x}", hasher.finalize())
 }
 
 fn normalize_kit(value: &str) -> String {
@@ -384,10 +387,16 @@ fn normalize_profile(value: &str) -> String {
     }
 }
 
+fn parse_saved_state(text: &str) -> Option<Value> {
+    let state: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let projects = state["projects"].as_array()?;
+    (!projects.is_empty() && projects.iter().all(Value::is_object)).then_some(state)
+}
+
 fn read_state() -> Value {
     let path = state_path();
     if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(mut state) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+        if let Some(mut state) = parse_saved_state(&text) {
             if state.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
                 if state.get("active").and_then(|v| v.as_u64()).is_none() {
                     state["active"] = json!(0);
@@ -439,6 +448,15 @@ fn write_state(state: &Value) -> Result<(), String> {
     let path = state_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    match fs::read(&path) {
+        Ok(bytes) if std::str::from_utf8(&bytes).ok().and_then(parse_saved_state).is_none() => {
+            let backup = path.with_extension(format!("json.{}.bak", next_id()));
+            fs::copy(&path, backup).map_err(|e| format!("Could not back up saved projects: {e}"))?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not read saved projects: {e}")),
     }
     let text = serde_json::to_string_pretty(&state_for_save(state)).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
@@ -1003,6 +1021,7 @@ fn queue_rows(project: &Value) -> Vec<Value> {
                 "revision": item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest"),
                 "testKit": kit_label(kit_raw),
                 "testKitKey": normalize_kit(kit_raw),
+                "profile": queue_profile(project, &item),
                 "status": status,
                 "lastResult": item.get("last_result").and_then(|v| v.as_str()).unwrap_or(""),
                 "paused": paused,
@@ -1262,6 +1281,7 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
             "run_summary.json" | "run-info.json" | "build-info.json" | "pc-info.json");
         if !is_metrics && !is_known { continue; }
         let Ok(mut entry) = archive.by_name(&name) else { continue; };
+        if entry.size() > 32 * 1024 * 1024 { continue; }
         let mut text = String::new();
         if std::io::Read::read_to_string(&mut entry, &mut text).is_err() { continue; }
         let Ok(val) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
@@ -1279,7 +1299,10 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
             _ => data.metrics.push(val),
         }
     }
-    Some(data)
+    let has_metrics = data.metrics.iter().any(Value::is_object);
+    let has_summary = [&data.summary, &data.run_summary, &data.screen]
+        .iter().any(|value| value.as_object().is_some_and(|fields| !fields.is_empty()));
+    (has_metrics || has_summary).then_some(data)
 }
 
 fn preset_label(value: &str) -> String {
@@ -2298,6 +2321,9 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
             "buildDir": project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""),
             "game": project.get("game").and_then(|v| v.as_str()).unwrap_or(""),
         },
+        "projects": state["projects"].as_array().into_iter().flatten()
+            .map(|p| p["name"].as_str().unwrap_or("Kit")).collect::<Vec<_>>(),
+        "activeProject": active_index(state),
         "themes": load_themes(),
         "builds": project_builds(project),
         "buildHistory": build_history(project),
@@ -2314,18 +2340,6 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
 }
 
 fn live_status(state: &State<'_, AppState>) -> Value {
-    if let Ok(mut guard) = state.job_pid.lock() {
-        if let Some(pid) = *guard {
-            // If process is gone, mark idle.
-            let output = Command::new("tasklist").args(["/FI", &format!("PID eq {}", pid), "/NH"]).output();
-            let alive = output.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())).unwrap_or(false);
-            if !alive {
-                *guard = None;
-                if let Ok(mut st) = state.job_status.lock() { *st = json!({}); }
-                if let Ok(mut started) = state.started_at.lock() { *started = None; }
-            }
-        }
-    }
     if let Ok(st) = state.job_status.lock() {
         if !st.is_null() && st.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
             let mut live = st.clone();
@@ -2447,6 +2461,26 @@ fn reuse_saved_paths(state: State<'_, AppState>) -> Result<Value, String> {
 fn list_builds() -> Value {
     let st = read_state();
     json!({"ok": true, "builds": project_builds(active_project(&st))})
+}
+
+fn idle_project_guard(state: &AppState) -> Result<std::sync::MutexGuard<'_, bool>, String> {
+    let active = state.run_active.lock().map_err(|e| e.to_string())?;
+    if *active || *state.build_active.lock().map_err(|e| e.to_string())? {
+        return Err("Wait for the active benchmark or build to finish.".into());
+    }
+    Ok(active)
+}
+
+#[tauri::command]
+fn select_project(index: usize, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    let mut saved = read_state();
+    if saved["projects"].get(index).is_none() {
+        return Err("Project no longer exists.".into());
+    }
+    saved["active"] = json!(index);
+    write_state(&saved)?;
+    Ok(json!({"ok": true, "message": "Project switched"}))
 }
 
 #[tauri::command]
@@ -2857,7 +2891,8 @@ fn open_build_folder(slug: String) -> Value {
 }
 
 #[tauri::command]
-fn add_kit(path: Option<String>) -> Result<Value, String> {
+fn add_kit(path: Option<String>, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
     let Some(path) = path else {
         return Ok(json!({"ok": false, "message": "Kit folder path required."}));
     };
@@ -2888,7 +2923,8 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn remove_kit() -> Result<Value, String> {
+fn remove_kit(state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
     let mut st = read_state();
     let len = st["projects"].as_array().map(|a| a.len()).unwrap_or(0);
     if len <= 1 {
@@ -3473,7 +3509,68 @@ fn kit_permission_reset_paths(use_fairbench: bool, root: &Path) -> Vec<PathBuf> 
     dirs.iter().map(|dir| root.join(dir)).collect()
 }
 
-fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun, String> {
+fn queue_profile(project: &Value, item: &Value) -> String {
+    item["profile"].as_str().filter(|s| !s.trim().is_empty())
+        .or_else(|| project["profile"].as_str())
+        .map(normalize_profile).unwrap_or_else(|| "series-s".into())
+}
+
+#[tauri::command]
+fn edit_queue(ids: Vec<String>, profile: String, kit: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    let mut saved = read_state();
+    let index = active_index(&saved);
+    let mut changed = false;
+    if let Some(queue) = saved["projects"][index]["run_queue"].as_array_mut() {
+        for row in queue {
+            if row["id"].as_str().is_some_and(|id| ids.iter().any(|selected| selected == id)) {
+                row["profile"] = json!(normalize_profile(&profile));
+                row["test_kit"] = json!(normalize_kit(&kit));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Err("Select a queue entry first.".into());
+    }
+    write_state(&saved)?;
+    Ok(json!({"ok": true, "message": "Queue settings saved"}))
+}
+
+fn verify_pinned_executable(expected: &Value, path: &Path) -> Result<(), String> {
+    let Some(pin) = expected.as_str().map(str::trim).filter(|pin| !pin.is_empty()) else {
+        return Ok(());
+    };
+    let digest = sha256_file(path);
+    if !digest.is_empty() && digest.eq_ignore_ascii_case(pin) {
+        return Ok(());
+    }
+    Err(format!("Executable does not match its saved SHA-256: {}", path.display()))
+}
+
+#[tauri::command]
+fn duplicate_queue(ids: Vec<String>, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    let mut saved = read_state();
+    let index = active_index(&saved);
+    let queue = saved["projects"][index]["run_queue"].as_array_mut()
+        .ok_or("Select a queue entry first.")?;
+    let mut copies: Vec<_> = queue.iter().filter(|row| row["id"].as_str()
+        .is_some_and(|id| ids.iter().any(|selected| selected == id))).cloned().collect();
+    if copies.is_empty() {
+        return Err("Select a queue entry first.".into());
+    }
+    for row in &mut copies {
+        row["id"] = json!(next_id());
+        row["status"] = json!("queued");
+        row["last_result"] = json!("");
+    }
+    queue.extend(copies);
+    write_state(&saved)?;
+    Ok(json!({"ok": true, "message": "Queue entries duplicated"}))
+}
+
+fn prepare_run_for(slug: Option<String>, queue_mode: bool, selected_ids: Option<&[String]>) -> Result<PreparedRun, String> {
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -3495,7 +3592,8 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
         let Some(found) = queue.iter().find(|q| {
             let paused = q.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
             let status = q.get("status").and_then(|v| v.as_str()).unwrap_or("queued");
-            !paused && (status == "queued" || status.is_empty())
+            let selected = selected_ids.map_or(true, |ids| q["id"].as_str().is_some_and(|id| ids.iter().any(|s| s == id)));
+            selected && !paused && (status == "queued" || status.is_empty())
         }).cloned() else {
             return Err("__QUEUE_EMPTY__".to_string());
         };
@@ -3517,12 +3615,21 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
     let kit_raw = item.get("test_kit").and_then(|v| v.as_str())
         .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or("standard");
     let game_exe = project.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let pins = &project["expected_sha256"];
+    let build_pin = format!("build:{target_slug}");
+    if let Err(e) = verify_pinned_executable(&pins[build_pin.as_str()], Path::new(&exe_path))
+        .and_then(|_| verify_pinned_executable(&pins["game"], Path::new(&game_exe)))
+    {
+        return prepare_fail(item_id.as_deref(), e);
+    }
     let bench_profile = resolve_bench_profile(&project, &item, &target_slug);
-    let explicit_profile = bench_profile.as_ref()
+    let explicit_profile = item["profile"].as_str().filter(|s| !s.trim().is_empty())
+        .or_else(|| bench_profile.as_ref()
         .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
-        .and_then(|v| v.as_str())
+        .and_then(|v| v.as_str()))
         .filter(|s| !s.trim().is_empty())
         .or_else(|| project.get("kit_profile").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+        .or_else(|| project["profile"].as_str().filter(|s| !s.trim().is_empty()))
         .map(normalize_profile);
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&target_slug).to_string();
     let revision = item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
@@ -3884,6 +3991,74 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff }
 }
 
+fn register_result_zip(path: &Path, copy_to_output: bool) -> Result<PathBuf, String> {
+    if !is_zip_path(path) || read_result_zip(path).is_none() {
+        return Err("No supported benchmark results were found in this ZIP.".into());
+    }
+    let source = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut saved = read_state();
+    let index = active_index(&saved);
+    let project = &mut saved["projects"][index];
+    let source_text = source.to_string_lossy().into_owned();
+    if !project["imports"].is_array() {
+        project["imports"] = json!([]);
+    }
+    let imports = project["imports"].as_array_mut().unwrap();
+    if !imports.iter().any(|item| item.as_str() == Some(&source_text)) {
+        imports.push(json!(source_text));
+        write_state(&saved)?;
+    }
+    if copy_to_output {
+        let output = saved["projects"][index]["zip_output"].as_str().unwrap_or("").trim();
+        if !output.is_empty() {
+            let folder = Path::new(output).join(format!("run-{}", next_id()));
+            let copy = || -> std::io::Result<()> {
+                fs::create_dir_all(output)?;
+                fs::create_dir(&folder)?;
+                let destination = folder.join(source.file_name().unwrap_or_default());
+                fs::copy(&source, &destination).map(|_| ()).inspect_err(|_| {
+                    let _ = fs::remove_file(&destination);
+                    let _ = fs::remove_dir(&folder);
+                })
+            };
+            copy().map_err(|e| format!("Result imported, but copying to ZIP output failed: {e}"))?;
+        }
+    }
+    Ok(source)
+}
+
+#[tauri::command]
+async fn pick_local_path(kind: String) -> Result<Value, String> {
+    if !cfg!(windows) {
+        return Ok(json!({"supported": false}));
+    }
+    let dialog = match kind.as_str() {
+        "folder" => "$d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }",
+        "exe" => "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Executable (*.exe)|*.exe'; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }",
+        "zip" => "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Benchmark result (*.zip)|*.zip'; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }",
+        "image" => "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp'; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }",
+        _ => return Err("Unknown file picker type.".into()),
+    };
+    let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; {dialog}");
+    let mut command = tokio::process::Command::new("powershell.exe");
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let output = command.args(["-NoProfile", "-Sta", "-Command", &script])
+        .output().await.map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("Could not open file picker: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let path = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    Ok(json!({"supported": true, "path": path}))
+}
+
+#[tauri::command]
+fn import_result_zip(path: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    register_result_zip(Path::new(path.trim()), false)?;
+    Ok(json!({"ok": true, "message": "Result imported"}))
+}
+
 async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
     let mut final_path = PathBuf::from(raw_path.trim());
     if final_path.to_string_lossy().ends_with(".tmp") {
@@ -3904,35 +4079,16 @@ async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let valid = if final_path.is_file() {
-        match fs::File::open(&final_path).ok().map(zip::ZipArchive::new) {
-            Some(Ok(archive)) => archive.len() > 0,
-            _ => false,
+    match register_result_zip(&final_path, true) {
+        Ok(path) => {
+            let _ = app.emit("run:completed", json!({"zip": path.to_string_lossy(), "ok": true}));
+            true
         }
-    } else {
-        false
-    };
-    if valid {
-        let absolute = fs::canonicalize(&final_path).unwrap_or(final_path);
-        let path_str = absolute.to_string_lossy().to_string();
-        let mut st = read_state();
-        let idx = active_index(&st);
-        if !st["projects"][idx].get("imports").map(|v| v.is_array()).unwrap_or(false) {
-            st["projects"][idx]["imports"] = json!([]);
+        Err(message) => {
+            let _ = app.emit("run:log", json!({"stream":"stderr","line":message}));
+            let _ = app.emit("run:completed", json!({"zip": final_path.to_string_lossy(), "ok": false}));
+            false
         }
-        if let Some(imports) = st["projects"][idx]["imports"].as_array_mut() {
-            let exists = imports.iter().filter_map(|v| v.as_str())
-                .any(|s| s == path_str.as_str() || Path::new(s) == absolute);
-            if !exists {
-                imports.push(json!(path_str.clone()));
-            }
-        }
-        let _ = write_state(&st);
-        let _ = app.emit("run:completed", json!({"zip": path_str, "ok": true}));
-        true
-    } else {
-        let _ = app.emit("run:completed", json!({"zip": final_path.to_string_lossy(), "ok": false}));
-        false
     }
 }
 
@@ -4012,7 +4168,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         // Prepare and spawn next unpaused queued item; skip items whose preparation fails.
         let mut next: Option<(tokio::process::Child, PreparedRun)> = None;
         loop {
-            match prepare_run_for(None, true) {
+            match prepare_run_for(None, true, ctx.selected_ids.as_deref()) {
                 Ok(mut next_prepared) => {
                     match next_prepared.command.spawn() {
                         Ok(next_child) => { next = Some((next_child, next_prepared)); break; }
@@ -4047,19 +4203,29 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
     if queue_mode {
         if let Ok(mut q) = ctx.queue_running.lock() { *q = false; }
     }
+    if let Ok(mut active) = ctx.run_active.lock() { *active = false; }
 }
 
-async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
-    {
-        if let Ok(pid) = state.job_pid.lock() {
-            if pid.is_some() {
-                return Ok(json!({"ok": false, "message": "A run is already active."}));
+fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, selected_ids: Option<Vec<String>>) -> Result<Value, String> {
+    let mut active = idle_project_guard(state)?;
+    if queue_mode {
+        let mut saved = read_state();
+        let index = active_index(&saved);
+        if let Some(queue) = saved["projects"][index]["run_queue"].as_array_mut() {
+            for row in queue {
+                let selected = selected_ids.as_ref().map_or(true, |ids| row["id"].as_str()
+                    .is_some_and(|id| ids.iter().any(|s| s == id)));
+                if selected && row["paused"].as_bool() != Some(true) {
+                    row["status"] = json!("queued");
+                    row["last_result"] = json!("");
+                }
             }
         }
+        write_state(&saved)?;
     }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
-    let mut prepared = match prepare_run_for(slug, queue_mode) {
+    let mut prepared = match prepare_run_for(slug, queue_mode, selected_ids.as_deref()) {
         Ok(prepared) => prepared,
         Err(message) => {
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
@@ -4090,7 +4256,10 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
         "fps": "-", "vram": "-", "label": prepared.kit_label
     });
     if let Ok(mut status) = state.job_status.lock() { *status = status_value.clone(); }
+    *active = true;
     let ctx = RunContext {
+        run_active: state.run_active.clone(),
+        selected_ids,
         app: app.clone(),
         job_pid: state.job_pid.clone(),
         job_status: state.job_status.clone(),
@@ -4112,25 +4281,12 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
 
 #[tauri::command]
 async fn run_selected_build(app: AppHandle, state: State<'_, AppState>, slug: Option<String>) -> Result<Value, String> {
-    spawn_run(app, &state, slug, false).await
+    spawn_run(app, &state, slug, false, None)
 }
 
 #[tauri::command]
-async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    // Reset every unpaused item to queued so the sequential runner processes the whole queue.
-    let mut st = read_state();
-    let idx = active_index(&st);
-    if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-        for item in queue.iter_mut() {
-            let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !paused {
-                item["status"] = json!("queued");
-                item["last_result"] = json!("");
-            }
-        }
-    }
-    let _ = write_state(&st);
-    spawn_run(app, &state, None, true).await
+async fn run_queue(app: AppHandle, state: State<'_, AppState>, ids: Option<Vec<String>>) -> Result<Value, String> {
+    spawn_run(app, &state, None, true, ids)
 }
 
 #[tauri::command]
@@ -4328,12 +4484,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
-    if let Ok(active) = state.build_active.lock() {
-        if *active { return Ok(json!({"ok": false, "message": "A build is already running."})); }
-    }
-    if let Ok(pid) = state.job_pid.lock() {
-        if pid.is_some() { return Ok(json!({"ok": false, "message": "A benchmark run is active. Wait for it to finish before building."})); }
-    }
+    let idle = idle_project_guard(&state)?;
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -4460,6 +4611,7 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
         }
     };
     if let Ok(mut active) = state.build_active.lock() { *active = true; }
+    drop(idle);
     let build_active = state.build_active.clone();
     let pid = child.id();
     let app_task = app.clone();
@@ -4547,6 +4699,54 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
 }
 
 /// Exports results_screen.png of the imported run at `path`, or of the newest import that has one without `path`.
+fn csv_field(value: &Value) -> String {
+    let mut text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if value.is_string() && text.trim_start().starts_with(['=', '+', '-', '@']) {
+        text.insert(0, '\'');
+    }
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+#[tauri::command]
+fn export_results_csv() -> Result<Value, String> {
+    let saved = read_state();
+    let data = results_data(active_project(&saved));
+    let rows = data["history"].as_array().filter(|rows| !rows.is_empty())
+        .ok_or("No results to export.")?;
+    let mut csv = String::from("\u{feff}Run,Scope,Pass,Capture FPS,Game FPS,P99 frame time (ms),Peak RAM (MiB),Status\r\n");
+    for row in rows {
+        let fields = ["label", "scope", "pass", "capture", "game", "p99", "ram", "status"];
+        csv.push_str(&fields.map(|key| csv_field(&row[key])).join(","));
+        csv.push_str("\r\n");
+    }
+    let folder = app_data_dir().join("exports");
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let path = folder.join(format!("benchmark-results-{}.csv", next_id()));
+    fs::write(&path, csv).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "message": format!("CSV saved to {}", path.display())}))
+}
+
+#[tauri::command]
+fn save_comparison_png(image: String) -> Result<Value, String> {
+    let encoded = image.strip_prefix("data:image/png;base64,").ok_or("Expected a PNG image.")?;
+    if encoded.len() > 4 * 1024 * 1024 {
+        return Err("The comparison image is too large.".into());
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|e| e.to_string())?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("The comparison image is invalid.".into());
+    }
+    let folder = app_data_dir().join("exports");
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let path = folder.join(format!("fps-comparison-{}.png", next_id()));
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "message": format!("Comparison saved to {}", path.display())}))
+}
+
 #[tauri::command]
 fn export_results_png(path: Option<String>) -> Value {
     let st = read_state();
@@ -4765,6 +4965,9 @@ pub fn run() {
             add_builds_batch,
             import_local_build,
             list_kits,
+            select_project,
+            edit_queue,
+            duplicate_queue,
             add_kit,
             remove_kit,
             open_folder,
@@ -4786,6 +4989,10 @@ pub fn run() {
             enqueue_build,
             build_selected_build,
             export_results_png,
+            import_result_zip,
+            pick_local_path,
+            export_results_csv,
+            save_comparison_png,
             set_background_image,
             clear_background_image,
             open_themes_folder,
@@ -4798,6 +5005,39 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn saved_state_requires_projects_and_queue_profile_prefers_row() {
+        assert!(parse_saved_state(r#"{"projects":[null]}"#).is_none());
+        assert!(parse_saved_state(r#"{"projects":[{"name":"Saved kit"}]}"#).is_some());
+        assert_eq!(queue_profile(&json!({"profile":"series-s"}), &json!({"profile":"series-x"})), "series-x");
+    }
+
+    #[test]
+    fn result_zip_requires_benchmark_data() {
+        let dir = TestDir::new("result-validation");
+        let path = dir.path().join("result.zip");
+        for (name, valid) in [("readme.json", false), ("results_screen.json", true)] {
+            let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut writer, br#"{"results":{"Average FPS":60}}"#).unwrap();
+            writer.finish().unwrap();
+            assert_eq!(read_result_zip(&path).is_some(), valid);
+        }
+    }
+
+    #[test]
+    fn integrity_and_csv_handle_existing_pins_and_untrusted_labels() {
+        let dir = TestDir::new("verify-pins");
+        let path = dir.path().join("build.exe");
+        fs::write(&path, "first").unwrap();
+        let pin = json!(sha256_file(&path).to_uppercase());
+        assert!(verify_pinned_executable(&pin, &path).is_ok());
+        fs::write(&path, "changed").unwrap();
+        assert!(verify_pinned_executable(&pin, &path).is_err());
+        assert_eq!(csv_field(&json!("=1+1")), "\"'=1+1\"");
+        assert_eq!(csv_field(&json!(-1)), "\"-1\"");
+    }
 
     #[test]
     fn studio_packs_have_distinct_scenes_and_resolvable_ids() {
