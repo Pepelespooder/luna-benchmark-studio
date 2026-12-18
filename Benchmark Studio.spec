@@ -60,6 +60,7 @@ if windows:
 assets_datas = [("assets/activity-bench-kit.zip", "assets"), ("assets/activity-builds.json", "assets"),
                 ("assets/fairbench-kit", "assets/fairbench-kit"),
                 ("assets/luna-asset-sheet.png", "assets"),
+                ("assets/themes", "assets/themes"),
                 ("assets/luna-logo.png", "assets"), ("assets/lunar-orbit.png", "assets"),
                 ("assets/crimson-macabre.png", "assets"), ("assets/macabre-brass-corner.png", "assets"),
                 ("assets/macabre-controls.png", "assets"), ("assets/macabre-crest.png", "assets")]

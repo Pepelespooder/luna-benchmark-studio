@@ -26,5 +26,10 @@ fn main() {
         Path::new("../assets/luna-asset-sheet.png"),
         &output.join("sheet.png"),
     );
+    for filename in ["macabre-crest.png", "crimson-macabre.png"] {
+        let source = Path::new("../assets").join(filename);
+        println!("cargo:rerun-if-changed={}", source.display());
+        stage_image(&source, &output.join(filename));
+    }
     tauri_build::build()
 }

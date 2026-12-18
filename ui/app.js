@@ -275,6 +275,10 @@
         }
         return res;
       },
+      run_custom_kit: async () => await tauriInvoke("run_custom_kit"),
+      build_custom_kit: async () => await tauriInvoke("build_custom_kit"),
+      save_kit_manifest: async (text, original) => await tauriInvoke("save_kit_manifest", { text, original }),
+      copy_current_zips: async () => await tauriInvoke("copy_current_zips"),
       save_settings: async (payload) => await tauriInvoke("save_project_settings", { payload }),
       reuse_saved_paths: async () => await tauriInvoke("reuse_saved_paths"),
       get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
@@ -433,10 +437,17 @@
     }
   }
 
+  let settingsProject = null;
   function renderAll() {
     updateNav();
     updateTopbar();
     if (!state) return;
+    const projectKey = JSON.stringify([state.activeProject, state.project?.root, state.project?.name]);
+    if (projectKey !== settingsProject) {
+      settingsProject = projectKey;
+      settingsDraft = {};
+      selectedQueue.clear();
+    }
     if (startupTheme) state.settings.theme = startupTheme.id;
 
     if (isTauri()) {
@@ -769,6 +780,13 @@
           </table>
         </div>
       </div>
+      ${state.settings?.hasManifest && isTauri() ? `<section class="glass-card">
+        <h2 class="card-title">Custom kit</h2>
+        <div class="toolbar-group">
+          <button class="btn" id="buildCustomKit">Build project</button>
+          <button class="btn btn-primary" id="runCustomKit">Run custom benchmarks</button>
+        </div>
+      </section>` : ""}
       <section class="glass-card build-history">
         <h2 class="card-title">Build history</h2>
         ${logs.length ? `<ul>${logs.map(name => `<li>${esc(name)}</li>`).join("")}</ul>`
@@ -778,6 +796,16 @@
   }
 
   function wireBuilds() {
+    const customBuild = $("#buildCustomKit");
+    if (customBuild) customBuild.onclick = () => call("build_custom_kit");
+    const customRun = $("#runCustomKit");
+    if (customRun) customRun.onclick = async () => {
+      const result = await call("run_custom_kit");
+      if (result?.ok) {
+        current = "benchmarks";
+        renderAll();
+      }
+    };
     const add = $("#openAddBuild");
     if (add) add.onclick = openModal;
     const imp = $("#importLocalBuild");
@@ -1349,6 +1377,7 @@
       ${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
       ${renderRunDetail(run, run.id === defaultRun(runs).id)}
       ${comparisonChart(runs, run)}
+      ${isTauri() && run.zip_path ? '<section class="glass-card"><button class="btn" id="loadResultTraces">Show capture timelines</button><div id="resultTraces"></div></section>' : ""}
       ${renderRanking(runs, run)}
       ${history.length ? `<div class="glass-card">
         <h2 class="card-title">Historical Comparison</h2>
@@ -1442,6 +1471,21 @@
       </div>`;
   }
 
+  function renderTrace({label, points}) {
+    const maxTime = Math.max(1, ...points.map(([time]) => time));
+    const maxValue = Math.max(1, ...points.map(([, value]) => value));
+    const stroke = points.map(([time, value]) =>
+      `${(48 + time / maxTime * 716).toFixed(2)},${(137 - value / maxValue * 113).toFixed(2)}`).join(" ");
+    return `<figure class="capture-trace">
+      <figcaption>${esc(label)}</figcaption>
+      <svg viewBox="0 0 780 160" role="img" aria-label="${esc(label)} over elapsed seconds">
+        <path d="M48 24V137H764" fill="none" stroke="currentColor"/>
+        <polyline points="${stroke}" fill="none" stroke="var(--chart-current,var(--accent))" stroke-width="2"/>
+        <text x="4" y="30">${oneDecimal(maxValue)}</text><text x="24" y="140">0</text>
+        <text x="764" y="154" text-anchor="end">${oneDecimal(maxTime)} s</text>
+      </svg></figure>`;
+  }
+
   function wireResults() {
     const queue = $("#openQueue");
     if (queue) queue.onclick = () => $('#nav [data-view="benchmarks"]').click();
@@ -1456,6 +1500,23 @@
       btn.onclick = () => { selectedPass = btn.dataset.resultTab; renderView(); };
     });
     const runs = resultRuns();
+    const traceButton = $("#loadResultTraces");
+    if (traceButton) traceButton.onclick = async () => {
+      const run = selectedRun(runs);
+      const panel = $("#resultTraces");
+      traceButton.disabled = true;
+      panel.textContent = "Reading capture data…";
+      try {
+        const { traces } = await tauriInvoke("read_result_traces", {
+          path: run.zip_path,
+          pass: selectedPass !== "All Passes" ? selectedPass : (run.history?.pass || "run")
+        });
+        panel.innerHTML = traces.length ? traces.map(renderTrace).join("") : "This result does not contain capture timelines.";
+      } catch (e) {
+        panel.textContent = String(e);
+      }
+      traceButton.disabled = false;
+    };
     const importZip = $("#importResultZip");
     if (importZip) importZip.onclick = () => call("import_result_zip");
     const saveGraph = $("#saveComparison");
@@ -1633,8 +1694,11 @@
     const fieldRows = fields.map((f) => `
       <div class="setting-row">
         <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
-        <input class="setting-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}"
+        <div class="setting-path"><input class="setting-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}"
                style="width:46%;min-width:180px;background:var(--field,var(--glass-strong));border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
+        ${isTauri() && ["build_dir", "game", "presentmon", "zip_output"].includes(f.key) ?
+          `<button class="btn btn-sm" data-setting-browse="${esc(f.key)}" aria-label="Browse for ${esc(f.label)}">Browse</button>` : ""}
+        </div>
       </div>`).join("");
     return `<div class="view">
       <div class="settings-grid">
@@ -1646,10 +1710,13 @@
             <button class="btn btn-primary btn-sm" id="saveSettings">Save project</button>
             <button class="btn btn-sm" id="reuseSavedPaths">Reuse saved paths</button>
             <button class="btn btn-sm" id="settingsOpenKit">Open Kit Folder</button>
+            ${isTauri() ? '<button class="btn btn-sm" id="copyCurrentZips">Copy current ZIPs</button>' : ""}
           </div>
         </div>
         <div class="glass-card appearance-card">
           <h2 class="card-title">Appearance</h2>
+          ${isTauri() ? `<div class="setting-row"><label for="animateLauncher">Show launch screen</label>
+            <input id="animateLauncher" type="checkbox" ${s.animate_launcher === false ? "" : "checked"}></div>` : ""}
           <div class="setting-row theme-picker">
             <label for="studioTheme">Theme</label>
             <div class="select-wrap"><select id="studioTheme"></select></div>
@@ -1693,6 +1760,14 @@
             <div class="value">${esc(s.testKit || "-")}</div>
           </div>
         </div>
+        ${isTauri() ? `<section class="glass-card" style="grid-column:1/-1">
+          <h2 class="card-title">Kit manifest</h2>
+          <button class="btn btn-sm" id="loadKitManifest">Open benchkit.json</button>
+          <div id="kitManifestEditor" hidden>
+            <textarea id="kitManifestText" class="kit-manifest-editor" aria-label="Kit manifest JSON" spellcheck="false"></textarea>
+            <button class="btn btn-primary btn-sm" id="saveKitManifest">Save kit manifest</button>
+          </div>
+        </section>` : ""}
         <div class="glass-card workspace-info" style="grid-column:1/-1;">
           <h2 class="card-title">Kit &amp; Workspace</h2>
           <div class="kv-list">
@@ -1716,6 +1791,43 @@
     $$("[data-setting-key]", $("#viewRoot")).forEach((input) => {
       input.oninput = () => { settingsDraft[input.dataset.settingKey] = input.value; };
     });
+    $$("[data-setting-browse]", $("#viewRoot")).forEach(button => {
+      button.onclick = async () => {
+        const projectKey = settingsProject;
+        const key = button.dataset.settingBrowse;
+        const path = await choosePath(["game", "presentmon"].includes(key) ? "exe" : "folder", "Choose a path");
+        if (path && settingsProject === projectKey) {
+          settingsDraft[key] = path;
+          const input = $(`[data-setting-key="${key}"]`);
+          if (input) input.value = path;
+        }
+      };
+    });
+    const loadManifest = $("#loadKitManifest");
+    if (loadManifest) loadManifest.onclick = async () => {
+      const key = settingsProject;
+      try {
+        const manifest = await tauriInvoke("read_kit_manifest");
+        if (settingsProject !== key || !loadManifest.isConnected) return;
+        if (!manifest.exists) {
+          toast("This kit has no benchkit.json");
+          return;
+        }
+        const editor = $("#kitManifestText");
+        editor.value = manifest.text;
+        $("#kitManifestEditor").hidden = false;
+        $("#saveKitManifest").onclick = () => call("save_kit_manifest", editor.value, manifest.text);
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+    const copyZips = $("#copyCurrentZips");
+    if (copyZips) copyZips.onclick = () => call("copy_current_zips");
+    const animate = $("#animateLauncher");
+    if (animate) animate.onchange = async () => {
+      const result = await call("save_settings", { animate_launcher: animate.checked });
+      if (!result?.ok) animate.checked = !animate.checked;
+    };
     const save = $("#saveSettings");
     if (save) save.onclick = async () => {
       const payload = Object.assign({}, settingsDraft);
@@ -1930,7 +2042,7 @@
       setStatus("Load error: " + String(err));
     }
     if (isTauri()) {
-      const delay = Math.max(0, 1050 - performance.now());
+      const delay = state?.settings?.animate_launcher === false ? 0 : Math.max(0, 1050 - performance.now());
       setTimeout(() => tauriInvoke("show_dashboard").catch(err => setStatus(String(err))), delay);
     }
     setInterval(pollLive, 1000);

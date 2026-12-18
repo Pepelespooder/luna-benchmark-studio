@@ -142,7 +142,42 @@
     "banner": [
       293,
       431
-    ]
+    ],
+    "assets": {
+      "benchmarks": "studio-art/macabre-benchmarks.png",
+      "builds": "studio-art/macabre-builds.png",
+      "results": "studio-art/macabre-results.png",
+      "gates": "studio-art/macabre-gates.png",
+      "director": "studio-art/macabre-director.png",
+      "settings": "studio-art/macabre-settings.png",
+      "crest": "studio-art/macabre-crest.png",
+      "header": "studio-art/crimson-macabre.png",
+      "frame": "studio-art/macabre-frame.png"
+    },
+    "logo": "crest",
+    "frame": "frame",
+    "splash": "header",
+    "pages": {
+      "benchmarks": {
+        "icon": "benchmarks",
+        "header": "header"
+      },
+      "builds": {
+        "icon": "builds"
+      },
+      "results": {
+        "icon": "results"
+      },
+      "gates": {
+        "icon": "gates"
+      },
+      "director": {
+        "icon": "director"
+      },
+      "settings": {
+        "icon": "settings"
+      }
+    }
   },
   {
     "id": "nebula",

@@ -24,7 +24,12 @@ import bench_core as core
 import bench_versions
 from bench_art import Image as ArtImage, fade_opacity, grade_lunar_orbit
 from bench_nebula import nebula_backdrop, nebula_glass, nebula_sky, nebula_slice
-from benchdesk import DEFAULT_THEME, THEMES, Studio, gate_strip_tag, theme_name
+import tkinter as tk
+from tkinter import ttk
+
+from benchdesk import (DEFAULT_THEME, THEMES, SidebarDropdown, Studio,
+                       fit_combobox_popdown, fit_sidebar_menu, gate_strip_tag,
+                       theme_name)
 
 
 def import_bundled_kit(temp_root):
@@ -426,6 +431,79 @@ class StudioTests(unittest.TestCase):
                     self.assertEqual(window.state.get("theme"), DEFAULT_THEME)
                 finally:
                     window.destroy()
+
+    def test_sidebar_menu_fit_restores_stretched_menu_size(self):
+        # Some Linux compositors stretch Tk menu popups to the parent window
+        # on Xwayland. fit_sidebar_menu must restore the requested size and
+        # leave a correctly sized menu untouched.
+        if not os.environ.get("DISPLAY"):
+            self.skipTest("needs a display (run under Xvfb)")
+        root = tk.Tk()
+        root.geometry("400x300")
+        try:
+            dropdown = SidebarDropdown(root, ["Alpha", "Beta"], "Alpha", None,
+                                       bg="#111111", fg="#eeeeee")
+            dropdown.pack()
+            root.update_idletasks()
+            root.update()
+            menu = dropdown._menu
+            menu.post(dropdown.winfo_rootx(), dropdown.winfo_rooty() + dropdown.winfo_height())
+            root.update_idletasks()
+            root.update()
+            want = (menu.winfo_reqwidth(), menu.winfo_reqheight(),
+                    dropdown.winfo_rootx(), dropdown.winfo_rooty() + dropdown.winfo_height())
+            root.tk.call("wm", "geometry", str(menu),
+                         f"{root.winfo_width()}x{root.winfo_height()}"
+                         f"+{root.winfo_rootx()}+{root.winfo_rooty()}")
+            root.update_idletasks()
+            root.update()
+            self.assertTrue(fit_sidebar_menu(dropdown))
+            root.update_idletasks()
+            root.update()
+            got = (menu.winfo_width(), menu.winfo_height(),
+                   menu.winfo_rootx(), menu.winfo_rooty())
+            self.assertEqual(got, want)
+            self.assertFalse(fit_sidebar_menu(dropdown))
+            menu.unpost()
+        finally:
+            root.destroy()
+
+    def test_combobox_popdown_fit_restores_stretched_size(self):
+        # Same stretched-popup behavior for the ttk combobox popdown.
+        if not os.environ.get("DISPLAY"):
+            self.skipTest("needs a display (run under Xvfb)")
+        root = tk.Tk()
+        root.geometry("400x300")
+        try:
+            ttk.Style(root).theme_use("clam")
+            combo = ttk.Combobox(root, values=["Series S", "Series X"], state="readonly")
+            combo.pack(fill="x", padx=10, pady=10)
+            combo.set("Series S")
+            root.update_idletasks()
+            root.update()
+            combo.event_generate("<Button-1>", x=combo.winfo_width() - 7,
+                                 y=combo.winfo_height() // 2)
+            root.update_idletasks()
+            root.update()
+            popdown = str(combo) + ".popdown"
+            self.assertTrue(int(root.tk.call("winfo", "exists", popdown)))
+            root.tk.call("wm", "geometry", popdown,
+                         f"{root.winfo_width()}x{root.winfo_height()}"
+                         f"+{root.winfo_rootx()}+{root.winfo_rooty()}")
+            root.update_idletasks()
+            root.update()
+            self.assertTrue(fit_combobox_popdown(combo))
+            root.update_idletasks()
+            root.update()
+            self.assertEqual(int(root.tk.call("winfo", "width", popdown)),
+                             combo.winfo_width())
+            self.assertEqual(int(root.tk.call("winfo", "rootx", popdown)),
+                             combo.winfo_rootx())
+            self.assertEqual(int(root.tk.call("winfo", "rooty", popdown)),
+                             combo.winfo_rooty() + combo.winfo_height())
+            self.assertFalse(fit_combobox_popdown(combo))
+        finally:
+            root.destroy()
 
     def test_is_activity_review_url(self):
         self.assertTrue(core.is_activity_review_url("https://activity.wtf/review"))

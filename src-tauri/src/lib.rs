@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod custom_kit;
 mod safeguard;
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct RunContext {
 }
 
 struct PreparedRun {
+    result_paths: Vec<PathBuf>,
     command: tokio::process::Command,
     item_id: Option<String>,
     name: String,
@@ -1867,6 +1869,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "fields": fields,
         "kitRoot": kit_root,
         "projectRoot": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
+        "hasManifest": kit_manifest_path(project).is_ok_and(|path| path.is_file()),
         "testKit": kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")),
         "theme": current_theme_id(state, &themes),
         "themeOptions": theme_names,
@@ -1877,7 +1880,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "diskGuardGb": project_disk_guard_gb(project),
         "diskGuardMinFreeGb": RUN_MIN_FREE_GB,
         "telemetry_enabled": telemetry_enabled(state),
-        "animate_launcher": true,
+        "animate_launcher": state["animate_launcher"].as_bool().unwrap_or(true),
         "update_channel": "stable",
         "statePath": state_path().to_string_lossy(),
     })
@@ -2378,6 +2381,11 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
                     let themes = load_themes();
                     theme_update = Some(resolve_theme_id(val, &themes));
                 }
+                "animate_launcher" => {
+                    if let Some(enabled) = value.as_bool() {
+                        st["animate_launcher"] = json!(enabled);
+                    }
+                }
                 "test_kit" => {
                     let norm = normalize_kit(value.as_str().unwrap_or("standard"));
                     st["projects"][idx]["test_kit"] = json!(norm);
@@ -2772,7 +2780,7 @@ fn open_folder(path: String) -> Value {
     if !target.exists() {
         return json!({"ok": false, "message": format!("Folder not found: {}", target.display())});
     }
-    let result = Command::new("explorer").arg(target.to_string_lossy().as_ref()).spawn();
+    let result = explorer_command(target.to_string_lossy().as_ref(), false).spawn();
     match result {
         Ok(_) => json!({"ok": true, "message": "Opened folder"}),
         Err(err) => json!({"ok": false, "message": err.to_string()}),
@@ -2829,6 +2837,51 @@ fn open_in_explorer(path: &str, select: bool) -> Value {
     }
 }
 
+fn trace_points(text: &str, time: &str, metric: &str) -> Vec<[f64; 2]> {
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else { return Vec::new(); };
+    let names = header.trim_start_matches('\u{feff}').split(',').map(|name| name.trim().trim_matches('"'));
+    let Some(x) = names.clone().position(|name| name == time) else { return Vec::new(); };
+    let Some(y) = names.clone().position(|name| name == metric) else { return Vec::new(); };
+    let stride = (lines.clone().count() / 800).max(1);
+    lines.step_by(stride).filter_map(|line| {
+        let columns = line.split(',').map(|cell| cell.trim().trim_matches('"').parse::<f64>().ok());
+        let t = columns.clone().nth(x)??;
+        let v = columns.clone().nth(y)??;
+        (t.is_finite() && v.is_finite() && t >= 0.0 && v >= 0.0).then_some([t, v])
+    }).collect()
+}
+
+#[tauri::command]
+fn read_result_traces(path: String, pass: String) -> Result<Value, String> {
+    let target = checked_result_zip(&path)?;
+    let file = fs::File::open(target).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let pass = match pass.as_str() {
+        "openworld" | "openworld-rtoff" | "prologue" | "run" => pass.as_str(),
+        _ => "run",
+    };
+    let files = [
+        (format!("{pass}.csv"), "t", "fps", "FPS"),
+        ("samples.csv".into(), "elapsed_s", "process_rss_mib", "Memory (MiB)"),
+        (format!("{pass}.mem.csv"), "t", "game_ws_mb", "Game memory (MiB)"),
+    ];
+    let mut traces = Vec::new();
+    for (filename, time, metric, label) in files {
+        let name = zip.file_names().find(|name| Path::new(name).file_name().and_then(|n| n.to_str()) == Some(&filename)).map(str::to_owned);
+        let Some(name) = name else { continue; };
+        let Ok(mut entry) = zip.by_name(&name) else { continue; };
+        if entry.size() > 8 * 1024 * 1024 { continue; }
+        let mut text = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut text).is_err() { continue; }
+        let points = trace_points(&text, time, metric);
+        if !points.is_empty() {
+            traces.push(json!({"label": label, "points": points}));
+        }
+    }
+    Ok(json!({"traces": traces}))
+}
+
 /// Opens one results ZIP with its default program.
 #[tauri::command]
 fn open_result_zip(path: String) -> Value {
@@ -2852,6 +2905,36 @@ fn open_elevated_logs_folder() -> Value {
         Ok(_) => json!({"ok": true}),
         Err(err) => json!({"ok": false, "message": format!("Could not open logs folder: {}", err)}),
     }
+}
+
+#[tauri::command]
+fn copy_current_zips(state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    let saved = read_state();
+    let project = active_project(&saved);
+    let output = project["zip_output"].as_str().unwrap_or("").trim();
+    if output.is_empty() {
+        return Err("Set a ZIP output folder first.".into());
+    }
+    let zips = active_zips_dir(project).ok_or("Active kit folder not found.")?;
+    let files = fs::read_dir(zips).map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_zip_path(path))
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Err("No ZIP archives were found in the active kit.".into());
+    }
+    let folder = Path::new(output).join(format!("session-{}", next_id()));
+    fs::create_dir_all(output).map_err(|e| e.to_string())?;
+    fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    for source in &files {
+        if let Err(e) = fs::copy(source, folder.join(source.file_name().unwrap_or_default())) {
+            let _ = fs::remove_dir_all(&folder);
+            return Err(format!("Could not copy benchmark ZIPs: {e}"));
+        }
+    }
+    Ok(json!({"ok": true, "message": format!("Copied {} ZIPs to {}", files.len(), folder.display())}))
 }
 
 #[tauri::command]
@@ -2888,6 +2971,76 @@ fn open_build_folder(slug: String) -> Value {
         }
     }
     json!({"ok": false, "message": "Build folder not created yet"})
+}
+
+fn kit_manifest_path(project: &Value) -> Result<PathBuf, String> {
+    let root = project_root(project);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err("Choose a kit folder first.".into());
+    }
+    let path = root.join("benchkit.json");
+    if let Ok(link) = fs::symlink_metadata(&path) {
+        if !link.file_type().is_file() {
+            return Err("benchkit.json must be a regular file inside the kit folder.".into());
+        }
+    }
+    Ok(path)
+}
+
+fn validate_kit_manifest(raw: &str) -> Result<Value, String> {
+    if raw.len() > 256 * 1024 {
+        return Err("Kit manifest is larger than 256 KB.".into());
+    }
+    let manifest: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Invalid kit JSON: {e}"))?;
+    if manifest["version"].as_u64() != Some(1) {
+        return Err("benchkit.json requires version 1.".into());
+    }
+    for section in ["run", "build"] {
+        if manifest.get(section).is_some_and(|value| !value.is_object()) {
+            return Err(format!("{section} must be a JSON object."));
+        }
+    }
+    if manifest.get("runs").is_some_and(|value| !value.as_array().is_some_and(|rows| rows.iter().all(Value::is_object))) {
+        return Err("runs must be an array of JSON objects.".into());
+    }
+    Ok(manifest)
+}
+
+#[tauri::command]
+fn read_kit_manifest() -> Result<Value, String> {
+    let saved = read_state();
+    let path = kit_manifest_path(active_project(&saved))?;
+    if !path.exists() {
+        return Ok(json!({"text": "", "exists": false}));
+    }
+    if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 256 * 1024 {
+        return Err("Kit manifest is larger than 256 KB.".into());
+    }
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Ok(json!({"text": text, "exists": true}))
+}
+
+#[tauri::command]
+fn save_kit_manifest(text: String, original: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    let saved = read_state();
+    let path = kit_manifest_path(active_project(&saved))?;
+    if !path.is_file() {
+        return Err("This kit has no benchkit.json.".into());
+    }
+    validate_kit_manifest(&text)?;
+    let actual = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if actual != original {
+        return Err("The manifest changed on disk. Reload it before saving.".into());
+    }
+    let temporary = path.with_extension(format!("json.{}.tmp", next_id()));
+    fs::write(&temporary, text).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(temporary);
+        return Err(format!("Could not save kit manifest: {err}"));
+    }
+    Ok(json!({"ok": true, "message": "Kit manifest saved"}))
 }
 
 #[tauri::command]
@@ -3775,7 +3928,7 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool, selected_ids: Option<
     let guard_roots = normalize_guard_roots(guard_paths);
     let reset_paths = kit_permission_reset_paths(use_fairbench, &guard_stop_root);
     Ok(PreparedRun {
-        command, item_id, name, kit_label: kit_label(kit_raw),
+        command, result_paths: Vec::new(), item_id, name, kit_label: kit_label(kit_raw),
         disk_guard_gb: project_disk_guard_gb(&project),
         guard_roots, guard_stop_root, reset_paths,
     })
@@ -4101,10 +4254,20 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         let aborted = ctx.abort_flag.lock().ok().map(|g| *g).unwrap_or(false);
         let guard_reason = finished.guard_reason.clone();
         let elevated_handoff = finished.elevated_handoff.clone();
-        let had_zip = finished.zip_marker.is_some();
+        let had_zip = finished.zip_marker.is_some() || !prepared.result_paths.is_empty();
         let mut zip_ok = true;
         if let Some(marker) = finished.zip_marker {
             zip_ok = process_zip_marker(ctx.app.clone(), marker).await;
+        }
+        if !aborted && finished.exit_code == 0 {
+            for path in &prepared.result_paths {
+                if !path.is_file() {
+                    let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line":format!("Missing custom kit result: {}", path.display())}));
+                    zip_ok = false;
+                } else {
+                    zip_ok &= process_zip_marker(ctx.app.clone(), path.to_string_lossy().into_owned()).await;
+                }
+            }
         }
         let had_cancel = finished.cancel_marker.is_some();
         if let Some(marker) = finished.cancel_marker {
@@ -4225,7 +4388,12 @@ fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, 
     }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
-    let mut prepared = match prepare_run_for(slug, queue_mode, selected_ids.as_deref()) {
+    let plan = if slug.as_deref() == Some("__custom_kit__") && !queue_mode {
+        custom_kit::run(active_project(&read_state()))
+    } else {
+        prepare_run_for(slug, queue_mode, selected_ids.as_deref())
+    };
+    let mut prepared = match plan {
         Ok(prepared) => prepared,
         Err(message) => {
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
@@ -4237,7 +4405,7 @@ fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, 
     let child = match prepared.command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let message = format!("Failed to start run: {}", err);
+            let message = if prepared.result_paths.is_empty() { format!("Failed to start run: {err}") } else { format!("Could not start Python for the kit collector: {err}") };
             if let Some(id) = prepared.item_id.as_deref() {
                 set_queue_status(Some(id), "error", &message);
             }
@@ -4277,6 +4445,34 @@ fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, 
         "message": format!("Running {}", name),
         "state": full_state(active_project(&st), &st, status_value, "Running"),
     }))
+}
+
+#[tauri::command]
+fn run_custom_kit(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    spawn_run(app, &state, Some("__custom_kit__".into()), false, None)
+}
+
+#[tauri::command]
+fn build_custom_kit(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let _idle = idle_project_guard(&state)?;
+    let saved = read_state();
+    let project = active_project(&saved);
+    let mut command = custom_kit::build(project)?;
+    let folder = project_root(project).join("studio-logs");
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let path = folder.join(format!("{}-custom-build.log", next_id()));
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = command.spawn().map_err(|e| e.to_string())?;
+    let active = state.build_active.clone();
+    *active.lock().map_err(|e| e.to_string())? = true;
+    tauri::async_runtime::spawn(async move {
+        let (code, log) = monitor_setup_child(app.clone(), child).await;
+        let saved = fs::write(&path, log);
+        if let Ok(mut active) = active.lock() { *active = false; }
+        let _ = app.emit("run:status", json!({"state":"BUILD_FINISHED","code":code,"log":path,
+            "detail": saved.err().map(|e| format!("Could not save build log: {e}"))}));
+    });
+    Ok(json!({"ok":true,"message":"Custom build started"}))
 }
 
 #[tauri::command]
@@ -4911,7 +5107,11 @@ fn preview_driver(window: tauri::WebviewWindow, dir: PathBuf) {
 #[tauri::command]
 fn startup_appearance(pinned: Option<String>) -> Value {
     let themes = load_themes();
-    let saved = current_theme_id(&read_state(), &themes);
+    let state = read_state();
+    if state["animate_launcher"] == false {
+        return Value::Null;
+    }
+    let saved = current_theme_id(&state, &themes);
     let find = |id: &str| themes.iter().find(|theme| theme["id"] == id);
     pinned.as_deref().and_then(find).or_else(|| find(&saved)).cloned().unwrap_or_default()
 }
@@ -4933,6 +5133,9 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let _ = seed_theme_files(&themes_dir());
+            if read_state()["animate_launcher"] == false {
+                let _ = show_dashboard(app.handle().clone());
+            }
             // Keep the dashboard reachable if frontend initialization fails.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -4966,6 +5169,9 @@ pub fn run() {
             import_local_build,
             list_kits,
             select_project,
+            read_kit_manifest,
+            save_kit_manifest,
+            read_result_traces,
             edit_queue,
             duplicate_queue,
             add_kit,
@@ -4974,6 +5180,7 @@ pub fn run() {
             open_build_folder,
             open_elevated_logs_folder,
             open_kit_zips_folder,
+            copy_current_zips,
             open_result_zip,
             open_result_zip_folder,
             get_queue,
@@ -4983,6 +5190,8 @@ pub fn run() {
             pause_resume_queue,
             run_queue,
             run_selected_build,
+            run_custom_kit,
+            build_custom_kit,
             abort_active_run,
             get_live_status,
             get_director_status,
@@ -5037,6 +5246,14 @@ mod tests {
         assert!(verify_pinned_executable(&pin, &path).is_err());
         assert_eq!(csv_field(&json!("=1+1")), "\"'=1+1\"");
         assert_eq!(csv_field(&json!(-1)), "\"-1\"");
+    }
+
+    #[test]
+    fn kit_manifest_and_trace_parsers_reject_invalid_input() {
+        assert!(validate_kit_manifest(r#"{"version":1,"run":{"command":["{game}"]}}"#).is_ok());
+        assert!(validate_kit_manifest(r#"{"version":2}"#).is_err());
+        assert!(validate_kit_manifest(r#"{"version":1,"runs":[1]}"#).is_err());
+        assert_eq!(trace_points("t,fps\n0,60\n1,NaN\n2,62", "t", "fps"), [[0.0, 60.0], [2.0, 62.0]]);
     }
 
     #[test]

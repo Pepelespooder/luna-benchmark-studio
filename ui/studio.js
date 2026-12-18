@@ -24,6 +24,7 @@ const Studio = (() => {
       }
     }
     texture("--card-texture", page.panel ?? theme.panel);
+    texture("--card-frame", page.frame ?? theme.frame);
     texture("--sidebar-texture", theme.sidebar);
     const wallpaper = asset(theme, page.wallpaper);
     const header = asset(theme, page.header);
@@ -200,6 +201,7 @@ const Studio = (() => {
     const rules = buttonStyles(theme.vars);
     if (styles.textContent !== rules) styles.textContent = rules;
     activePack = theme;
+    document.body.classList.toggle("themed-frame", Boolean(theme.vars["--card-frame"]));
     const logo = document.querySelector(".brand-logo");
     const custom = asset(theme, theme.logo);
     logo.classList.toggle("custom-logo", !!custom);

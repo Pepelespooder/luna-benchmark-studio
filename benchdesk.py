@@ -987,6 +987,118 @@ class ThemeOverlay:
         self._key = key
 
 
+def _set_toplevel_geometry(tk_interp, path, width, height, x, y):
+    """Set a popup toplevel size and position, skipping an already-correct one."""
+    try:
+        if not tk_interp.call("winfo", "exists", path) or not tk_interp.call("winfo", "viewable", path):
+            return False
+        current = tuple(int(tk_interp.call("winfo", option, path))
+                        for option in ("width", "height", "rootx", "rooty"))
+        if current == (width, height, x, y):
+            return False
+        tk_interp.call("wm", "geometry", path, f"{width}x{height}+{x}+{y}")
+        return True
+    except tk.TclError:
+        return False
+
+
+def _find_listbox(tk_interp, path):
+    pending = [(path, 0)]
+    while pending:
+        current, depth = pending.pop()
+        if depth > 3:
+            continue
+        for child in tk_interp.call("winfo", "children", current):
+            if tk_interp.call("winfo", "class", child) == "Listbox":
+                return child
+            pending.append((child, depth + 1))
+    return None
+
+
+def fit_menu_window(menu, x, y):
+    """Restore a posted Tk menu stretched to the main window by the compositor."""
+    interp = menu.tk
+    try:
+        if not interp.call("winfo", "viewable", str(menu)):
+            return False
+        width = int(interp.call("winfo", "reqwidth", str(menu)))
+        height = int(interp.call("winfo", "reqheight", str(menu)))
+        if width < 2 or height < 2:
+            return False
+        if x + width > menu.winfo_screenwidth():
+            x = max(0, menu.winfo_screenwidth() - width)
+        if y + height > menu.winfo_screenheight():
+            y = max(0, menu.winfo_screenheight() - height)
+    except tk.TclError:
+        return False
+    return _set_toplevel_geometry(interp, str(menu), width, height, x, y)
+
+
+def fit_sidebar_menu(dropdown):
+    """Restore a posted sidebar menu stretched to the main window by the compositor.
+
+    Some Linux compositors size override-redirect popups (Tk menus and ttk
+    combobox popdowns) to their parent window on Xwayland/Wayland. The menu
+    still reports its requested size, so resize it back below its button.
+    A correctly sized popup is left untouched.
+    """
+    try:
+        x = dropdown.winfo_rootx()
+        y = dropdown.winfo_rooty() + dropdown.winfo_height()
+        if y > dropdown.winfo_screenheight() - dropdown._menu.winfo_reqheight():
+            y = max(0, dropdown.winfo_rooty() - dropdown._menu.winfo_reqheight())
+    except tk.TclError:
+        return False
+    return fit_menu_window(dropdown._menu, x, y)
+
+
+def fit_combobox_popdown(combo):
+    """Restore a posted ttk combobox popdown stretched to the main window.
+
+    Same compositor behavior as fit_sidebar_menu. The desired size follows
+    Tk's own layout: combobox width, full listbox height when it fits on
+    screen, otherwise the larger side (below or above) capped to screen.
+    """
+    interp = combo.tk
+    popdown = str(combo) + ".popdown"
+    try:
+        if not interp.call("winfo", "viewable", popdown):
+            return False
+        listbox = _find_listbox(interp, popdown)
+        if listbox is None:
+            return False
+        width = max(combo.winfo_width(), int(interp.call("winfo", "reqwidth", listbox)))
+        height = int(interp.call("winfo", "reqheight", listbox))
+        if width < 2 or height < 2:
+            return False
+        x = combo.winfo_rootx()
+        top = combo.winfo_rooty()
+        bottom = top + combo.winfo_height()
+        screen_width, screen_height = combo.winfo_screenwidth(), combo.winfo_screenheight()
+        below_space, above_space = screen_height - bottom, top
+        if height <= below_space:
+            y = bottom
+        elif height <= above_space:
+            y = top - height
+        elif below_space >= above_space:
+            y, height = bottom, max(1, below_space)
+        else:
+            height, y = max(1, above_space), top - max(1, above_space)
+        if x + width > screen_width:
+            x = max(0, screen_width - width)
+    except tk.TclError:
+        return False
+    return _set_toplevel_geometry(interp, popdown, width, height, x, y)
+
+
+def _schedule_popup_fits(widget, fit, *args):
+    for delay in (30, 150):
+        try:
+            widget.after(delay, fit, *args)
+        except tk.TclError:
+            return
+
+
 class SidebarDropdown(tk.Menubutton):
     """Reliable menu dropdown used in the sidebar (native menus always open)."""
 
@@ -997,8 +1109,12 @@ class SidebarDropdown(tk.Menubutton):
         self._command = command
         self._menu = tk.Menu(self, tearoff=0)
         self.configure(menu=self._menu)
+        self._menu.bind("<Map>", self._schedule_fit, add="+")
         self._style_menu()
         self._rebuild()
+
+    def _schedule_fit(self, _event=None):
+        _schedule_popup_fits(self, fit_sidebar_menu, self)
 
     def _style_menu(self, **colors):
         opts = {"bg": colors.get("bg", self.cget("bg")), "fg": colors.get("fg", self.cget("fg")),
@@ -1091,6 +1207,8 @@ class Studio(tk.Tk):
         self.default_check_map = self.style.map("TCheckbutton", "indicatorbackground")
         self._logo_cache = {}
         self.configure_theme()
+        for sequence in ("<Button-1>", "<F4>", "<Alt-Down>"):
+            self.bind_class("TCombobox", sequence, self._combobox_opened, add="+")
         self.job = None
         self.activity_zip_project = None
         self.messages = queue.Queue()
@@ -1292,6 +1410,11 @@ class Studio(tk.Tk):
         field_font = self.font(10)[:2] if self.roomy else "TkTextFont"
         for widget in ("TEntry", "TCombobox", "TCombobox*Listbox"):
             self.option_add(f"*{widget}.font", field_font)
+
+    def _combobox_opened(self, event=None):
+        combo = getattr(event, "widget", None) if event is not None else None
+        if combo is not None:
+            _schedule_popup_fits(combo, fit_combobox_popdown, combo)
 
     def build_sidebar(self):
         layout = self.theme.layout

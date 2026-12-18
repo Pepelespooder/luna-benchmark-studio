@@ -4,7 +4,7 @@ Luna Bench is a Windows desktop app for comparing game builds. Queue benchmarks,
 watch FPS and VRAM during a run, then compare average FPS, 1% lows and 0.1% lows
 against a baseline.
 
-[Launch](#launch) · [Run a benchmark](#run-a-benchmark) · [Themes](#themes) · [Develop Studio](#develop-studio) · [Python Studio](PYTHON-STUDIO.md)
+[Launch](#launch) · [Run a benchmark](#run-a-benchmark) · [Themes](#themes) · [Develop Studio](#develop-studio)
 
 ## Screenshots
 
@@ -39,8 +39,6 @@ cargo run --locked -p bench-studio
 
 The desktop interface also runs on Linux for development. Benchmark capture
 and process control depend on Windows.
-
-For the legacy Tk application, see the [Python Studio guide](PYTHON-STUDIO.md#download-and-run).
 
 ## Run a benchmark
 
