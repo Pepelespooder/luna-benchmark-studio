@@ -1,0 +1,237 @@
+name: Release
+
+# How maintainers cut a release:
+#   1. Set bench_core.APP_VERSION to the version being released.
+#   2. Push a tag v<APP_VERSION> (for example v0.3.0), or run this
+#      workflow manually with workflow_dispatch.
+# A tag push whose version differs from APP_VERSION fails the
+# resolve job before anything is built or published.
+#
+# Asset names must match bench_core._platform_release_asset exactly,
+# or the in-app updater will not find the package:
+#   Windows: Benchmark-Studio-<version>-win-x64.zip
+#   Linux:   LUNA-Benchmark-Studio-<version>-linux-x86_64.tar.gz
+# plus SHA256SUMS.txt ("<sha256>  <file>" lines), which the updater
+# verifies before installing (bench_core.check_app_update).
+#
+# The Qt preview build (benchdesk_qt.py, second target in
+# "Benchmark Studio.spec") is not packaged or published here yet;
+# wiring it into a release job waits for the Tk-to-Qt cutover so
+# these asset names and flows stay undisturbed until then.
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # bench_core imports only the standard library plus the local
+      # bench_hashes/bench_versions helpers, so APP_VERSION can be
+      # read here without installing the project dependencies.
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          app_version="$(python -c 'from bench_core import APP_VERSION; print(APP_VERSION)')"
+          if [ "$EVENT_NAME" = "push" ]; then
+            version="${REF_NAME#v}"
+            if [ "$version" != "$app_version" ]; then
+              echo "::error::Tag ${REF_NAME} does not match bench_core.APP_VERSION (${app_version}). Bump APP_VERSION or push a matching tag."
+              exit 1
+            fi
+          else
+            version="$app_version"
+          fi
+          prerelease="false"
+          case "$version" in
+            *-*) prerelease="true" ;;
+          esac
+          if [ "$INPUT_PRERELEASE" = "true" ]; then
+            prerelease="true"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "Releasing v${version} (prerelease=${prerelease})"
+
+  build-windows:
+    name: Build Windows
+    needs: resolve
+    runs-on: windows-latest
+    defaults:
+      run:
+        # bash (Git Bash on the runner), matching the Windows CI job:
+        # it expands globs and runs the same scripts as on Linux.
+        shell: bash
+    env:
+      # Match the Linux default of UTF-8 text I/O instead of cp1252,
+      # as in the Windows CI job.
+      PYTHONUTF8: "1"
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The dev extra from pyproject.toml carries the runtime set
+      # plus the bounded PyInstaller used for packaging.
+      - name: Install Python dependencies
+        run: 'python -m pip install ".[dev]"'
+
+      - name: Build with PyInstaller
+        run: 'python -m PyInstaller --noconfirm "Benchmark Studio.spec"'
+
+      # The updater requires a folder build: Benchmark Studio.exe
+      # with the _internal folder beside it (dist output of the
+      # spec's COLLECT step). Zip that folder so the archive keeps
+      # the "Benchmark Studio/..." layout the updater extracts.
+      - name: Zip Windows build
+        run: |
+          test -f "dist/Benchmark Studio/Benchmark Studio.exe"
+          test -d "dist/Benchmark Studio/_internal"
+          python - <<'PY'
+          import os
+          import shutil
+
+          version = os.environ["RELEASE_VERSION"]
+          archive = shutil.make_archive(
+              f"dist/Benchmark-Studio-{version}-win-x64",
+              "zip",
+              root_dir="dist",
+              base_dir="Benchmark Studio",
+          )
+          print(archive)
+          PY
+          test -f "dist/Benchmark-Studio-${RELEASE_VERSION}-win-x64.zip"
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/Benchmark-Studio-${{ env.RELEASE_VERSION }}-win-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux
+    needs: resolve
+    # Pinned to Ubuntu 22.04 (glibc 2.35), the oldest release the
+    # portable Linux build targets (see README.md), rather than
+    # ubuntu-latest, whose newer glibc would quietly raise the
+    # minimum supported distro version.
+    runs-on: ubuntu-22.04
+    env:
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Same system setup as the Linux CI job (.github/workflows/ci.yml).
+      - name: Install system dependencies
+        run: "sudo apt-get update && sudo apt-get install -y python3-tk xvfb"
+
+      - name: Install Python dependencies
+        run: 'python -m pip install ".[dev]"'
+
+      - name: Build with PyInstaller
+        run: 'python -m PyInstaller --noconfirm "Benchmark Studio.spec"'
+
+      # The updater looks for the luna-benchmark-studio binary and
+      # the _internal folder beside it inside the tarball
+      # (bench_core._apply_linux_update). Tar the spec's COLLECT
+      # output folder so both keep that relative layout.
+      - name: Tar Linux build
+        run: |
+          test -x "dist/luna-benchmark-studio/luna-benchmark-studio"
+          test -d "dist/luna-benchmark-studio/_internal"
+          tar -czf "dist/LUNA-Benchmark-Studio-${RELEASE_VERSION}-linux-x86_64.tar.gz" \
+            -C dist luna-benchmark-studio
+          test -f "dist/LUNA-Benchmark-Studio-${RELEASE_VERSION}-linux-x86_64.tar.gz"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/LUNA-Benchmark-Studio-${{ env.RELEASE_VERSION }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [resolve, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      # One "<sha256>  <file>" line per package, the format
+      # bench_hashes.parse_sha256sums reads. Fail if a package is
+      # missing instead of publishing a release the updater
+      # would reject as unverified.
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          windows_asset="Benchmark-Studio-${RELEASE_VERSION}-win-x64.zip"
+          linux_asset="LUNA-Benchmark-Studio-${RELEASE_VERSION}-linux-x86_64.tar.gz"
+          test -f "$windows_asset"
+          test -f "$linux_asset"
+          : > SHA256SUMS.txt
+          sha256sum "$windows_asset" >> SHA256SUMS.txt
+          sha256sum "$linux_asset" >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: LUNA Benchmark Studio ${{ needs.resolve.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/Benchmark-Studio-${{ needs.resolve.outputs.version }}-win-x64.zip
+            release-assets/LUNA-Benchmark-Studio-${{ needs.resolve.outputs.version }}-linux-x86_64.tar.gz
+            release-assets/SHA256SUMS.txt

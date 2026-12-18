@@ -1,2 +1,10 @@
 /target/
 /artifacts/
+__pycache__/
+*.pyc
+/build/
+/build-*/
+/dist/
+/dist-*/
+/screens/
+/.venv/

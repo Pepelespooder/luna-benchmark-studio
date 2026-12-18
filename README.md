@@ -1,5 +1,7 @@
 # Luna Bench
 
+The [Python Studio guide](PYTHON-STUDIO.md) covers the Qt and Tk launchers, tests and packaging retained in this checkout.
+
 Luna Bench (`bench-studio-rs`) is a Tauri 2 / Rust desktop application for
 Windows with a WebView2 frontend. It manages benchmark builds, runs
 FairBench and standard benchmark kits in sequence, streams live telemetry
