@@ -30,5 +30,86 @@
     "--sans": "\"Segoe UI\", Inter, system-ui, sans-serif",
     "--mono": "\"Cascadia Mono\", Consolas, monospace"
   },
-  "backgroundImage": "luna-orbit.png"
+  "backgroundImage": "luna-orbit.png",
+  "assets": {
+    "seated": "seated.png",
+    "builds": "builds.png",
+    "results": "results.png",
+    "gates": "gates.png",
+    "director": "director.png",
+    "settings": "settings.png",
+    "nav-benchmarks": "nav-benchmarks.svg",
+    "nav-builds": "nav-builds.svg",
+    "nav-results": "nav-results.svg",
+    "nav-gates": "nav-gates.svg",
+    "nav-director": "nav-director.svg",
+    "nav-settings": "nav-settings.svg",
+    "peek": "peek.png",
+    "orbit": "orbit.svg",
+    "halo": "halo.svg",
+    "eclipse": "eclipse.svg",
+    "starlight": "starlight.svg"
+  },
+  "pages": {
+    "benchmarks": {
+      "illustration": "seated",
+      "icon": "nav-benchmarks",
+      "vars": {
+        "--accent": "#C7AEFF"
+      },
+      "header": "peek"
+    },
+    "builds": {
+      "illustration": "builds",
+      "icon": "nav-builds",
+      "vars": {
+        "--accent": "#ACBDFF"
+      }
+    },
+    "results": {
+      "illustration": "results",
+      "icon": "nav-results",
+      "vars": {
+        "--accent": "#8EDBFA",
+        "--chart-current": "#8EDBFA",
+        "--chart-reference": "#DEABFF"
+      }
+    },
+    "gates": {
+      "illustration": "gates",
+      "icon": "nav-gates",
+      "vars": {
+        "--accent": "#85E3CD"
+      }
+    },
+    "director": {
+      "illustration": "director",
+      "icon": "nav-director",
+      "vars": {
+        "--accent": "#E6ADFF"
+      }
+    },
+    "settings": {
+      "illustration": "settings",
+      "icon": "nav-settings",
+      "vars": {
+        "--accent": "#D2BBFF"
+      }
+    }
+  },
+  "loadingLayout": "side",
+  "headerLayout": "side",
+  "splash": "peek",
+  "loadingTitle": "LUNA Benchmark Studio",
+  "loadingCaption": "Moonrise  ·  Preparing workspace",
+  "buttons": {
+    "primary": {
+      "normal": "orbit",
+      "hover": "halo",
+      "pressed": "eclipse"
+    },
+    "navigation": {
+      "selected": "starlight"
+    }
+  }
 }

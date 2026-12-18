@@ -224,8 +224,29 @@ fn studio_themes() -> Vec<Value> {
     )).unwrap();
     moonrise["backgroundImageData"] = json!("studio-art/Luna-Moonrise/luna-orbit.png");
     moonrise["banner"] = json!("peek");
+    if let Some(assets) = moonrise["assets"].as_object_mut() {
+        for image in assets.values_mut() {
+            *image = json!(format!("studio-art/Luna-Moonrise/{}", image.as_str().unwrap()));
+        }
+    }
     themes.push(moonrise);
     themes
+}
+
+// Pack artwork stays relative to the themes directory. Repeated references
+// share a named asset instead of duplicating its bytes in every button state.
+fn resolve_pack_assets(data: &mut Value, dir: &Path) {
+    let Some(assets) = data.get_mut("assets").and_then(Value::as_object_mut) else { return };
+    let Ok(base) = dir.canonicalize() else { assets.clear(); return };
+    assets.retain(|_, image| {
+        let Some(relative) = image.as_str().map(Path::new) else { return false };
+        if relative.is_absolute() { return false; }
+        let Ok(file) = base.join(relative).canonicalize() else { return false };
+        if !file.starts_with(&base) || !file.is_file() { return false; }
+        let Some(url) = file_to_data_url(&file) else { return false };
+        *image = Value::String(url);
+        true
+    });
 }
 
 fn load_themes() -> Vec<Value> {
@@ -283,6 +304,7 @@ fn load_themes() -> Vec<Value> {
                     data[field] = json!(resolve_theme_background(image, &dir));
                 }
             }
+            resolve_pack_assets(&mut data, &dir);
             data["id"] = json!(id);
             data["name"] = json!(name);
             data["author"] = json!(author);
@@ -308,6 +330,7 @@ fn load_themes() -> Vec<Value> {
 
 fn resolve_theme_id(value: &str, themes: &[Value]) -> String {
     let needle = value.trim();
+    let needle = needle.strip_prefix("pack:").unwrap_or(needle);
     for theme in themes {
         if theme.get("id").and_then(|v| v.as_str()) == Some(needle) {
             return needle.to_string();
@@ -2247,6 +2270,21 @@ fn latest_live_gate(project: &Value) -> Value {
 
 mod hardware;
 
+fn build_history(project: &Value) -> Vec<String> {
+    let root = project_root(project);
+    if root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let mut logs: Vec<_> = fs::read_dir(root.join("studio-logs"))
+        .into_iter().flatten().flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.contains("build") && name.ends_with(".log"))
+        .collect();
+    logs.sort_unstable_by(|a, b| b.cmp(a));
+    logs
+}
+
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
     let test_kit = kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
     json!({
@@ -2262,6 +2300,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
         },
         "themes": load_themes(),
         "builds": project_builds(project),
+        "buildHistory": build_history(project),
         "queue": queue_rows(project),
         "catalog": catalog_rows(project),
         "results": results_data(project),
@@ -4763,6 +4802,7 @@ mod tests {
     #[test]
     fn studio_packs_have_distinct_scenes_and_resolvable_ids() {
         let themes = studio_themes();
+        assert_eq!(resolve_theme_id("pack:luna-moonrise", &themes), "luna-moonrise");
         let mut scenes = HashSet::new();
         assert_eq!(themes.len(), 9);
         for theme in &themes {
@@ -4787,6 +4827,35 @@ mod tests {
             .join("run3-ps-check");
         fs::create_dir_all(&dir).expect("create run3-ps-check dir");
         dir
+    }
+
+    #[test]
+    fn build_history_uses_only_the_active_kits_build_logs() {
+        let dir = TestDir::new("build-history");
+        let project = json!({"root": dir.path()});
+        assert!(build_history(&project).is_empty());
+        let logs = dir.path().join("studio-logs");
+        fs::create_dir_all(logs.join("folder-build.log")).unwrap();
+        fs::write(logs.join("01-run.log"), "").unwrap();
+        assert!(build_history(&project).is_empty());
+        fs::write(logs.join("01-build.log"), "").unwrap();
+        fs::write(logs.join("02-build.log"), "").unwrap();
+        assert_eq!(build_history(&project), ["02-build.log", "01-build.log"]);
+    }
+
+    #[test]
+    fn theme_art_is_local_and_missing_images_fall_back() {
+        let dir = TestDir::new("theme-assets");
+        let base = dir.path().join("pack");
+        fs::create_dir_all(base.join("icons")).unwrap();
+        fs::write(base.join("icons/home.png"), b"icon").unwrap();
+        fs::write(dir.path().join("other.png"), b"other").unwrap();
+        let mut theme = json!({"assets": {
+            "home": "icons/home.png", "outside": "../other.png", "missing": "gone.png",
+            "absolute": base.join("icons/home.png"), "invalid": 3
+        }});
+        resolve_pack_assets(&mut theme, &base);
+        assert_eq!(theme["assets"], json!({"home": "data:image/png;base64,aWNvbg=="}));
     }
 
     struct TestDir(PathBuf);

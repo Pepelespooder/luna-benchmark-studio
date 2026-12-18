@@ -66,7 +66,9 @@ no rebuild needed.
 
 ### Studio desktop controls
 
-Use the sidebar to switch themes. **Set as default** pins the startup theme
+See [Building a theme pack](docs/tauri-themes.md) for per-page layouts, custom artwork, button states and the Relay example.
+
+Use Settings → Appearance to switch themes. **Set as default** pins the startup theme
 in this desktop profile. **Clear default** resumes using the last saved theme.
 The nine Studio packs share artwork with Qt in `assets/themes/`. Cargo stages
 the PNGs under `ui/studio-art/` when building. Edit the source artwork
@@ -77,6 +79,7 @@ A custom pack can set `headerImage`, `loadingImage` and `loadingCaption` alongsi
 Use `--cta-gradient` and `--cta-text` in `vars` for primary button colors.
 A custom pack with a bundled ID takes precedence.
 
+Ctrl+Shift+Page Up and Ctrl+Shift+Page Down cycle through installed themes.
 Ctrl+1 through Ctrl+4 open Benchmarks, Builds, Results and Settings.
 Ctrl+F focuses search on Builds. In Results, select a baseline to compare
 average FPS and low percentiles on a shared scale. Use matching presets

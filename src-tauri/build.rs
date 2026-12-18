@@ -16,7 +16,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         for entry in fs::read_dir(path).unwrap() {
             let entry = entry.unwrap();
-            if entry.path().extension().is_some_and(|ext| ext == "png") {
+            if entry.path().extension().is_some_and(|ext| ext == "png" || (dir == "Luna-Moonrise" && ext == "svg")) {
                 stage_image(&entry.path(), &output.join(dir).join(entry.file_name()));
             }
         }

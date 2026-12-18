@@ -49,9 +49,9 @@ body {
   position: fixed;
   inset: 0;
   z-index: -2;
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   filter: blur(var(--bg-blur, 0px)) brightness(var(--bg-dim, 0.90));
   pointer-events: none;
   transition: filter .16s ease;
@@ -1069,47 +1069,36 @@ code { font-size: 12px; }
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
-.sidebar {
-  background: var(--bg-sidebar);
-  overflow-y: auto;
-  gap: 8px;
-  padding: 12px;
-}
-.sidebar > * { flex-shrink: 0; }
-.sidebar-spacer { flex: 1 0 0; }
-.wordmark { flex-direction: column; gap: 0; padding: 0 0 6px; font-size: 18px; }
-.wordmark .brand-logo {
-  width: clamp(84px, 15vh, 146px);
-  height: clamp(84px, 15vh, 146px);
-  filter: url(#logoInk);
-  mix-blend-mode: normal;
-  margin-bottom: 10px;
-  transform: scale(1.12);
-}
-.wordmark small { font-weight: 400; font-size: 11px; letter-spacing: .03em; color: var(--muted); }
-.theme-picker { display: grid; gap: 5px; }
-.theme-picker select { width: 100%; }
-.btn { background: var(--surface); border: 1px solid var(--border); }
+.sidebar { background: var(--bg-sidebar); overflow-y: auto; }
+.wordmark .brand-logo { filter: url(#logoInk); mix-blend-mode: normal; }
+.nav-item { border: 1px solid transparent; }
+.theme-picker { flex-wrap: wrap; }
+.theme-picker select { min-width: 155px; }
+.btn { background: var(--button, var(--surface)); border: 1px solid var(--border); }
 .btn:hover { background: var(--surface-hover); border-color: var(--accent); }
 .btn-primary, #runSelectedBuild { background: var(--cta-gradient); color: var(--cta-text); }
-.btn-primary:hover, #runSelectedBuild:hover { background: var(--cta-gradient); filter: brightness(1.1); }
+.btn-primary:hover, #runSelectedBuild:hover { background: var(--cta-hover, var(--cta-gradient)); filter: brightness(1.05); }
+.btn-primary:active, #runSelectedBuild:active { background: var(--cta-pressed, var(--cta-gradient)); }
 .btn-danger { background: rgba(185,28,28,.26); color: var(--red); }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
-.nav-item.active { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); color: var(--text); }
+.nav-item.active { background: var(--accent-soft); box-shadow: none; border-color: var(--accent); color: var(--text); }
 button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-#bg-layer.orbit { background-size: 100% 128%; background-position: center bottom; }
 #bg-layer:not(.orbit) { opacity: .62; }
 .topbar { position: relative; overflow: hidden; flex: none; }
 .topbar > div { position: relative; }
 #scene { display: none; }
-body[data-view="benchmarks"] .topbar:has(#scene:not([hidden])) { min-height: clamp(78px, 12vh, 138px); }
-body[data-view="benchmarks"] #scene:not([hidden]) {
+body .topbar:has(#scene:not([hidden])) { min-height: clamp(78px, 12vh, 138px); }
+body #scene:not([hidden]) {
   display: block; position: absolute; right: 0; bottom: 0; height: 100%; width: 62%;
   object-fit: cover; object-position: 78% center; pointer-events: none;
 }
-body[data-view="benchmarks"][data-theme-id="luna-moonrise"] #scene:not([hidden]) {
-  width: 42%; right: 10%; height: 95%; object-fit: contain; object-position: center bottom;
-  border-bottom: 1px solid var(--accent);
+.side-header .topbar::before {
+  content: ""; position: absolute; inset: auto 0 0; height: 7%;
+  background: var(--glass-strong); border-top: 1px solid var(--accent);
+}
+body.side-header #scene:not([hidden]) {
+  width: 53%; right: 8.333%; height: calc(100% - 8px);
+  object-fit: contain; object-position: right bottom;
 }
 #loading:not([hidden]) {
   position: fixed; inset: 0; z-index: 100; background: var(--bg-base);
@@ -1121,29 +1110,47 @@ body[data-view="benchmarks"][data-theme-id="luna-moonrise"] #scene:not([hidden])
   overflow: hidden; padding-bottom: 22px;
 }
 #loading canvas { width: 100%; height: 128px; object-fit: cover; margin-bottom: 8px; }
-[data-theme-id="luna-moonrise"] #loading canvas { object-fit: contain; }
+.side-splash #loading canvas { object-fit: contain; }
 #loading span { color: var(--muted); }
 .bench-split .bench-main > .queue-card, .bench-split .bench-side > .console-card {
   flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
 }
 .bench-split .queue-card:has(.queue-empty) [data-queue-action] { display: none; }
 .benchmarks-view { min-height: 554px; }
-.results-empty, .builds-empty { height: 300px; text-align: center; }
-[data-theme-id="luna-moonrise"] .queue-empty::before {
-  content: ""; flex: 1 1 150px; width: 100%; min-height: 0; max-height: 270px;
-  background: url("studio-art/Luna-Moonrise/seated.png") center bottom / contain no-repeat;
+.queue-copy { display: grid; justify-items: center; gap: 7px; min-width: 0; }
+.queue-empty:has(.mascot) { flex-direction: row; gap: 20px; }
+.queue-empty .mascot {
+  flex: 0 1 33.333%; max-width: 270px; max-height: 100%; aspect-ratio: 1;
+  min-width: 0;
 }
-[data-theme-id="luna-moonrise"] .builds-empty {
-  background: url("studio-art/Luna-Moonrise/builds.png") right 16px bottom 12px / auto 130px no-repeat;
+.build-history { flex: none; }
+.build-history ul { max-height: 135px; overflow: auto; margin: 8px 0; line-height: 1.7; }
+.builds-empty, .results-empty {
+  display: grid; place-content: center; justify-items: center; text-align: center;
+  color: var(--muted); min-height: 145px;
 }
-[data-theme-id="luna-moonrise"] .results-empty {
-  background: url("studio-art/Luna-Moonrise/results.png") right bottom / auto 135px no-repeat;
+.results-empty { height: 100%; min-height: 430px; }
+.results-empty h2 { color: var(--text); }
+.mascot { position: relative; pointer-events: none; }
+.mascot canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: contain; object-position: right bottom;
 }
-[data-theme-id="luna-moonrise"] .settings-grid > :first-child::after {
-  content: ""; display: block; height: 118px; margin-top: 10px;
-  background: url("studio-art/Luna-Moonrise/settings.png") right bottom / contain no-repeat;
+.queue-empty .mascot canvas { object-position: center; }
+.builds-empty, .results-empty { position: relative; }
+:is(.builds-empty, .results-empty) .mascot {
+  position: absolute; width: 190px; height: var(--art-height, 138px); right: 18px; bottom: 8px;
 }
-
+[data-view="settings"] .view { min-height: 100%; }
+.appearance-card { display: flex; flex-direction: column; }
+.appearance-card .mascot {
+  flex: 1 0 0;
+  max-height: var(--art-height, 138px);
+  margin-top: auto;
+  min-height: 0;
+  pointer-events: none;
+}
+.workspace-info .v { overflow-wrap: anywhere; }
 .hardware-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1237,19 +1244,16 @@ body[data-view="benchmarks"][data-theme-id="luna-moonrise"] #scene:not([hidden])
 .catalog-check:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .fps-chart { display: grid; gap: 12px; }
-.fps-chart select { max-width: 32vw; padding: 5px; background: var(--glass-strong); border: 1px solid var(--border); }
+.fps-chart select { color-scheme: dark; appearance: none; color: var(--text); max-width: 32vw; padding: 5px; background: var(--glass-strong); border: 1px solid var(--border); }
 .fps-row {
   display: grid; grid-template-columns: 100px 1fr 64px 135px;
   gap: 12px; align-items: center; font-variant-numeric: tabular-nums;
 }
-.fps-fill { height: 10px; background: var(--accent); border-radius: 2px; }
-.fps-fill.reference { height: 6px; margin-top: 3px; background: var(--muted); }
+.fps-fill { height: 10px; background: var(--chart-current, var(--accent)); border-radius: 2px; }
+.fps-fill.reference { height: 6px; margin-top: 3px; background: var(--chart-reference, var(--muted)); }
 .fps-row > span:last-child { color: var(--muted); }
 
 @media (max-height: 760px) {
-  .sidebar { gap: 5px; padding: 8px 12px; }
-  .sidebar .nav-item { padding-block: 7px; }
-  .sidebar .sidebar-kit { gap: 4px; }
   .benchmarks-view { min-height: 555px; }
   .queue-empty { padding: 8px; }
 }
@@ -1265,3 +1269,69 @@ body[data-view="benchmarks"][data-theme-id="luna-moonrise"] #scene:not([hidden])
 .startup #loading canvas { margin: 0; height: 124px; }
 .startup #loading strong { font-size: 18px; }
 .startup #loading span { font-size: 13px; }
+
+.startup.side-splash #loading > div {
+  position: relative; align-content: end; padding-bottom: 14px;
+}
+.startup.side-splash #loading canvas {
+  position: absolute; bottom: 55px; right: 8%; width: 53%; height: 154px;
+  object-position: right bottom;
+}
+.startup.side-splash #loading strong {
+  position: absolute; top: 70px; left: 22px; width: 130px; font-size: 21px; text-align: left;
+}
+.startup.side-splash #loading span {
+  border-top: 2px solid var(--accent); padding-top: 14px;
+}
+
+/* Keep selectable data and logs independent of navigation and button labels. */
+button, .wordmark, .sidebar label, .card-title, .hardware-label, .topbar {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.select-wrap select, .select-wrap select option, .setting-input, .catalog-search,
+.fps-chart select, .modal textarea, .live-console {
+  background-color: var(--field, var(--glass-strong));
+  color: var(--text);
+}
+.recent-stat, .gate-card, .stat, .info-cell, .pass-row {
+  background-color: var(--alternate, var(--surface));
+}
+tbody tr.selected td, .rank-row.selected td, .build-row.selected td {
+  background-color: var(--selection, var(--accent-soft));
+}
+.btn:disabled { color: var(--disabled, var(--muted)); }
+.btn-primary:disabled { color: var(--cta-text); }
+[data-theme-id="nebula"] #scene, [data-theme-id="nebula"] #loading canvas { object-position: 88% center; }
+.startup:not(.side-splash) #loading canvas { object-position: 78% center; }
+
+@media (max-height: 780px) {
+  .settings-grid .setting-row { padding-block: 3px; }
+  .settings-grid .setting-input { padding-block: 5px !important; }
+  .settings-grid .workspace-info .kv { padding-block: 3px; }
+}
+
+/* Use only the space remaining below the tables, keeping every row accessible. */
+body:is([data-view="director"], [data-view="gates"]) .view {
+  min-height: 100%;
+}
+body:is([data-view="director"], [data-view="gates"]) .view > .mascot {
+  min-height: 0;
+  flex: 1 0 0;
+  max-height: var(--art-height, 138px);
+  margin: auto 18px 0 0;
+  pointer-events: none;
+}
+
+/* Theme assets decorate the native controls without replacing their labels. */
+.wordmark .brand-logo.custom-logo { filter: none; }
+.nav-item canvas { width: 17px; height: 17px; object-fit: contain; }
+.nav-item canvas:not([hidden]) ~ svg { display: none; }
+.mascot[data-align="left"] canvas { object-position: left bottom; }
+.mascot[data-align="center"] canvas { object-position: center bottom; }
+.queue-empty .mascot canvas { object-position: center; }
+:is(.builds-empty, .results-empty) .mascot[data-align="left"] { left: 18px; right: auto; }
+:is(.builds-empty, .results-empty):has(.mascot[data-align="center"]) { padding-bottom: 148px; }
+:is(.builds-empty, .results-empty) .mascot[data-align="center"] { right: calc(50% - 95px); }
+body .glass-card { background-image: var(--card-texture, none); background-size: cover; }
+body .sidebar { background-image: var(--sidebar-texture, none); background-size: cover; }

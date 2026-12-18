@@ -120,13 +120,17 @@
     const override = settings.background_image_data || settings.background_image || "";
     const themeImage = (selectedTheme && selectedTheme.backgroundImageData) ? selectedTheme.backgroundImageData : "";
     const image = override || themeImage;
-    layer.style.backgroundImage = image ? `url("${String(image).replace(/"/g, "%22")}")` : "none";
+    // Moonrise contains embedded header artwork above the wallpaper.
+    const orbit = !override && !selectedTheme?.wallpaper && selectedTheme?.banner === "peek";
+    layer.classList.toggle("orbit", orbit);
+    Studio.paint(layer, orbit ? [image, 0, 345, 2560, 1255] : [image], "cover");
   }
 
   function applyTheme(themeOrName) {
     const themes = (state && Array.isArray(state.themes)) ? state.themes : [];
-    const selected = (typeof themeOrName === "object" && themeOrName) ? themeOrName
+    const pack = (typeof themeOrName === "object" && themeOrName) ? themeOrName
       : themes.find((t) => t.id === themeOrName || t.name === themeOrName);
+    const selected = pack && Studio.forPage(pack, current);
     appliedThemeVars.forEach((key) => document.documentElement.style.removeProperty(key));
     appliedThemeVars = [];
     if (selected && selected.vars && typeof selected.vars === "object") {
@@ -138,8 +142,7 @@
       document.body.dataset.theme = selected.name || selected.id || "Nova Blue";
       document.body.dataset.themeId = selected.id || "";
       applyBackgroundAppearance(selected);
-      $("#bg-layer").classList.toggle("orbit", selected.banner === "peek" && !state.settings.background_image && !state.settings.background_image_data);
-      Studio.sync(themes, selected);
+      Studio.sync(selected);
       return;
     }
     const fallback = typeof themeOrName === "string" ? themeOrName : "Nova Blue";
@@ -367,7 +370,9 @@
         state = await bridge.get_state();
         renderAll();
       }
-      if (result && result.message && result.ok !== false) toast(result.message);
+      // Theme changes already show the new name in the status bar.
+      const themeOnly = method === "save_settings" && args[0]?.theme && Object.keys(args[0]).length === 1;
+      if (result?.message && !themeOnly) toast(result.message);
       return result;
     } catch (err) {
       toast(String(err && err.message ? err.message : err));
@@ -397,8 +402,12 @@
     const previous = startupTheme;
     startupTheme = null;
     const result = await call("save_settings", { theme: id });
-    if (!result?.ok) startupTheme = previous;
-    renderAll();
+    if (!result?.ok) {
+      startupTheme = previous;
+      renderAll();
+    } else {
+      setStatus(document.body.dataset.theme);
+    }
   }
 
   function renderAll() {
@@ -406,7 +415,7 @@
     updateTopbar();
     if (!state) return;
     if (startupTheme) state.settings.theme = startupTheme.id;
-    applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Nova Blue");
+
     $("#sidebarKit").innerHTML = (state.project.testKitOptions || []).map((label) =>
       `<option value="${esc(label)}" ${label === state.project.testKit ? "selected" : ""}>${esc(label)}</option>`).join("");
     $("#sidebarRemoveKit").disabled = false;
@@ -599,7 +608,7 @@
   function renderCatalogRows() {
     const entries = catalogFilteredRows();
     if (!entries.length) {
-      return `<tr><td colspan="7" class="empty-state ${catalogMergedRows().length ? "" : "builds-empty"}">No builds or catalog entries match this view.</td></tr>`;
+      return `<tr><td colspan="7" class="empty-state">No builds or catalog entries match this view.</td></tr>`;
     }
     return entries.map(({ row, card }) => {
       const slug = String((card && card.slug) || (row && row.slug) || "");
@@ -702,6 +711,7 @@
 
   function renderBuilds() {
     const total = catalogMergedRows().length;
+    const logs = state.buildHistory || [];
     return `<div class="view builds-view">
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
       <div class="glass-card catalog-card" id="catalogPanel">
@@ -731,6 +741,11 @@
           </table>
         </div>
       </div>
+      <section class="glass-card build-history">
+        <h2 class="card-title">Build history</h2>
+        ${logs.length ? `<ul>${logs.map(name => `<li>${esc(name)}</li>`).join("")}</ul>`
+          : '<div class="builds-empty">No builds recorded for this kit</div>'}
+      </section>
     </div>`;
   }
 
@@ -857,11 +872,13 @@
         <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
         <tbody>${body}</tbody>
       </table></div>` : `<div class="queue-empty">
-        <div class="queue-empty-title">Run queue is empty</div>
-        <div class="queue-empty-copy">Add builds from the catalog or paste a repo URL to get started.</div>
+        <div class="queue-copy">
+        <div class="queue-empty-title">Your run queue is empty</div>
+        <div class="queue-empty-copy">Add a build to choose a profile and start benchmarking.</div>
         <div class="queue-empty-actions">
           <button class="btn btn-sm" id="queueOpenBuilds">Open Builds</button>
           <button class="btn btn-sm btn-primary" id="queueAddBuild">+ Add build</button>
+        </div>
         </div>
       </div>`;
     return `<div class="glass-card queue-card">
@@ -1209,18 +1226,25 @@
     const history = data.history || [];
     const runs = resultRuns();
     const run = selectedRun(runs);
+    if (!run && !history.length) {
+      return `<section class="glass-card results-empty">
+        <h2>No recorded results yet</h2>
+        <p>Complete a benchmark to compare frame rates and review run details.</p>
+        <button class="btn btn-primary" id="openQueue">Open run queue</button>
+      </section>`;
+    }
     if (!run) {
       return `<div class="view">
         <div class="glass-card">
           <h2 class="card-title">Results</h2>
           <p class="card-sub">No FairBench results screen yet.</p>
-          ${history.length ? `<div class="table-wrap"><table>
+          <div class="table-wrap"><table>
             <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
             <tbody>${history.slice().reverse().map((h) => `<tr>
               <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
               <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
               <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("")}</tbody>
-          </table></div>` : `<div class="empty-state results-empty">No recorded results yet.</div>`}
+          </table></div>
         </div>
       </div>`;
     }
@@ -1327,6 +1351,8 @@
   }
 
   function wireResults() {
+    const queue = $("#openQueue");
+    if (queue) queue.onclick = () => $('#nav [data-view="benchmarks"]').click();
     const baseline = $("#baseline");
     if (baseline) baseline.onchange = () => {
       baselineId = baseline.value;
@@ -1510,7 +1536,7 @@
       <div class="setting-row">
         <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
         <input class="setting-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}"
-               style="width:46%;min-width:180px;background:rgba(9,13,22,.62);border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
+               style="width:46%;min-width:180px;background:var(--field,var(--glass-strong));border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
       </div>`).join("");
     return `<div class="view">
       <div class="settings-grid">
@@ -1524,16 +1550,12 @@
             <button class="btn btn-sm" id="settingsOpenKit">Open Kit Folder</button>
           </div>
         </div>
-        <div class="glass-card">
+        <div class="glass-card appearance-card">
           <h2 class="card-title">Appearance</h2>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Theme</div></div>
-            ${selectHtml("settingsTheme",
-              (state.themes && state.themes.length
-                ? state.themes
-                : (s.themeOptions || ["Nova Blue", "Blue Pink", "GTA VI Vibe"]).map((name) => ({ id: name, name }))
-              ).map((t) => ({ value: t.id, label: t.name })),
-              s.theme || "Nova Blue")}
+          <div class="setting-row theme-picker">
+            <label for="studioTheme">Theme</label>
+            <div class="select-wrap"><select id="studioTheme"></select></div>
+            <button class="btn btn-sm" id="pinTheme">Set as default</button>
           </div>
           <div class="setting-row">
             <div class="label-col"><div class="label">Background Image</div></div>
@@ -1573,7 +1595,7 @@
             <div class="value">${esc(s.testKit || "-")}</div>
           </div>
         </div>
-        <div class="glass-card" style="grid-column:1/-1;">
+        <div class="glass-card workspace-info" style="grid-column:1/-1;">
           <h2 class="card-title">Kit &amp; Workspace</h2>
           <div class="kv-list">
             <div class="kv"><span class="k">Project kit</span><span class="v">${esc(s.projectRoot || "-")}</span></div>
@@ -1590,22 +1612,21 @@
   }
 
   function wireSettings() {
+    const themes = state.themes || [];
+    const active = themes.find(t => t.id === document.body.dataset.themeId) || themes[0];
+    if (active) Studio.wirePicker(themes, active, selectTheme);
     $$("[data-setting-key]", $("#viewRoot")).forEach((input) => {
       input.oninput = () => { settingsDraft[input.dataset.settingKey] = input.value; };
     });
     const save = $("#saveSettings");
     if (save) save.onclick = async () => {
       const payload = Object.assign({}, settingsDraft);
-      const theme = $("#settingsTheme");
-      if (theme) payload.theme = theme.value;
       const result = await call("save_settings", payload);
       if (result && result.ok) settingsDraft = {};
     };
     const reuseSaved = $("#reuseSavedPaths");
     if (reuseSaved) reuseSaved.onclick = async () => {
       const payload = Object.assign({}, settingsDraft);
-      const theme = $("#settingsTheme");
-      if (theme) payload.theme = theme.value;
       const saved = await call("save_settings", payload);
       if (!(saved && saved.ok)) return;
       const result = await call("reuse_saved_paths");
@@ -1617,10 +1638,6 @@
     $$("#settingsOpenKit, #settingsOpenKitFolder").forEach((btn) => {
       btn.onclick = () => call("open_kit_folder");
     });
-    const theme = $("#settingsTheme");
-    if (theme) theme.onchange = async () => {
-      await selectTheme(theme.value);
-    };
     const setBg = $("#settingsSetBackground");
     if (setBg) setBg.onclick = () => {
       const path = window.prompt("Background image path (.png, .jpg, .jpeg, .webp)", "");
@@ -1664,6 +1681,7 @@
     document.body.dataset.view = current;
     const root = $("#viewRoot");
     if (!root || !state) return;
+    applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Nova Blue");
     // Results re-renders on every selection, sort and refresh: keep the scroll position there.
     const keepScroll = current === "results" && renderedView === "results";
     const scrollTop = keepScroll ? root.scrollTop : 0;
@@ -1678,6 +1696,7 @@
     root.scrollTop = scrollTop;
     const rankWrap = rankLeft ? $(".rank-wrap", root) : null;
     if (rankWrap) rankWrap.scrollLeft = rankLeft;
+    Studio.pageArt(current, root);
     renderedView = current;
     updateLiveStrip(state.live || {});
   }
@@ -1730,9 +1749,18 @@
   function closeModal() { $("#modalBackdrop").classList.add("hidden"); }
 
   function wireStatic() {
-    $("#studioTheme").onchange = event => selectTheme(event.target.value);
     document.addEventListener("keydown", event => {
       if (!event.ctrlKey || event.altKey || $("#modalBackdrop:not(.hidden)")) return;
+      if (event.shiftKey && ["PageUp", "PageDown"].includes(event.key)) {
+        event.preventDefault();
+        const themes = state?.themes || [];
+        if (!event.repeat && themes.length) {
+          const index = themes.findIndex(t => t.id === document.body.dataset.themeId);
+          const step = event.key === "PageDown" ? 1 : -1;
+          selectTheme(themes[(index + step + themes.length) % themes.length].id);
+        }
+        return;
+      }
       const view = ["benchmarks", "builds", "results", "settings"][Number(event.key) - 1];
       if (view) {
         event.preventDefault();
@@ -1785,8 +1813,6 @@
     const match = themes.find((t) => t.id === name || t.name === name);
     applyTheme(match || name);
     if (state && state.settings && match) state.settings.theme = match.id;
-    const sel = $("#settingsTheme");
-    if (sel && match) sel.value = match.id;
   };
 
   async function initState() {
@@ -1812,6 +1838,12 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     applyTheme("Nova Blue");
+    const logo = $(".brand-logo");
+    const canvas = document.createElement("canvas");
+    canvas.className = logo.className;
+    canvas.setAttribute("aria-hidden", "true");
+    logo.replaceWith(canvas);
+    Studio.paint(canvas, [logo.src, 160, 160, 1680, 1680]);
     wireStatic();
     if (isTauri()) {
       initState();
