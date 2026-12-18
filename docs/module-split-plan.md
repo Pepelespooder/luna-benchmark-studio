@@ -16,7 +16,7 @@ passes its verification below.
   why in the local coding standards record.
 - Each seam is one revertible changeset. Prefer one commit per seam.
 
-## Inventory — `bench_core.py` (4406 lines)
+## Inventory — `bench_core.py` (4852 lines)
 
 Top-level shape: constants, about 160 functions, and one class
 (`RunDiskGuard`, lines 2760–2805). There is no `__all__`.
@@ -42,7 +42,7 @@ Top-level shape: constants, about 160 functions, and one class
 | 3837–3979 | Run marker and GPU events | `_record_run_marker`, `parse_gpu_hang_events`, `parse_gpu_reset_events` |
 | 3982–4406 | App updater remainder | `parse_sha256sums`, `check_app_update`, `download_app_update`, `apply_app_update` |
 
-## Inventory — `benchdesk.py` (4976 lines)
+## Inventory — `benchdesk.py` (5965 lines)
 
 Top-level shape: theme constants, helpers, two widget classes, the
 `Studio` class (lines 459–4377, about 180 methods), two dialogs, and the
@@ -54,7 +54,7 @@ Top-level shape: theme constants, helpers, two widget classes, the
 | 216–456 | Widgets | `NebulaSurfaces`, `SidebarDropdown` |
 | 459–748 | `Studio` setup and theme | `__init__`, `configure_theme`, `build_sidebar` |
 | 750–1091 | Motion and widget factories | `sync_motion`, `animate_frame`, `button`, `field`, `scroll_area` |
-| 1093–1494 | Switching and page shell | `switch_theme`, `switch_project`, `show`, `page_header`, `card` |
+| 1093–1494 | Switching and page shell | `switch_theme`, `show`, `page_header`, `card` |
 | 1497–1647 | Hardware polling | `read_hardware`, `poll_hardware`, `poll_gpu_hang`, `poll_tdr_reset` |
 | 1649–1911 | Run queue panel | `render_queue_panel`, `queue_apply_selected`, `show_failed_runs_dialog` |
 | 1913–2210 | Home page | `workspace`, `add_source` |

@@ -22,9 +22,13 @@ Switching themes rebuilds the current page. It also preserves the Settings edito
 
 ### Custom themes
 
-You can add your own theme as a JSON file. Put one file per theme in the `themes` folder inside the Studio data folder — `%LOCALAPPDATA%\Benchmark Studio\themes` on Windows, or `${XDG_DATA_HOME:-~/.local/share}/benchmark-studio/themes` on Linux. Restart Studio after adding or editing a file. The theme then appears in the **Theme** picker under its `name`. Studio saves the choice as `custom:<slug>` in `projects.json`.
+You can add your own theme as a JSON file. Put one file per theme in the `themes` folder inside the Studio data folder — `%LOCALAPPDATA%\Benchmark Studio\themes` on Windows, or `${XDG_DATA_HOME:-~/.local/share}/benchmark-studio/themes` on Linux. Click **Reload themes** in Settings after adding or editing a file by hand. The theme then appears in the **Theme** picker under its `name`. Studio saves the choice as `custom:<slug>` in `projects.json`.
 
 Missing palette and layout values inherit from Lunar Dark. A file with invalid values is skipped, and Studio still starts.
+
+Custom themes are also checked for readable contrast: text, muted text, selections, and buttons must reach at least 3.0:1, and body text below 4.5:1 still loads but shows a contrast warning in Settings. The warning is only a label in the Custom themes card, so a low-contrast theme keeps working while you adjust its colors.
+
+In Settings, the **Custom themes** card creates a theme from a built-in base (name and slug fields), edits the selected custom theme's background image and overlay coordinates, deletes a custom theme file after confirmation, and reloads hand-edited files without a restart. Saving overlay fields validates them against the theme schema, and the change applies live when that theme is active. Theme files in the `themes` folder stay hand-editable at any time; a file that no longer validates is skipped and the picker falls back to Lunar Dark.
 
 ```json
 {
@@ -94,7 +98,35 @@ python3 -m venv .venv
 sh launch-linux.sh
 ```
 
-Some systems need a C compiler, Python development headers, and Linux API headers to install `pynput` from source. To build the standalone binary, install PyInstaller in the same environment and run `.venv/bin/python -m PyInstaller --noconfirm "Benchmark Studio.spec"` on Linux.
+`pyproject.toml` is the source of truth for dependency bounds, and `requirements-linux.txt` mirrors its runtime set (the platform-neutral `requirements.txt` carries the same set for Windows source runs). Installing with `pip install .` from the checkout installs that same runtime set from the project metadata.
+
+Some systems need a C compiler, Python development headers, and Linux API headers to install `pynput` from source. To build the standalone binary, install the dev extra in the same environment with `.venv/bin/pip install ".[dev]"` (it adds the pinned `ruff` and PyInstaller), then run `.venv/bin/python -m PyInstaller --noconfirm "Benchmark Studio.spec"` on Linux.
+
+## Cutting a release
+
+Maintainers set `APP_VERSION` in `bench_core.py`, then push a tag `vX.Y.Z` that matches it exactly (or run the Release workflow manually, which uses `APP_VERSION` directly); the workflow fails loudly if a tag and `APP_VERSION` disagree. It builds the Windows ZIP and Linux tarball with PyInstaller, publishes a GitHub Release with generated notes, and attaches `SHA256SUMS.txt` checksums for both packages. The [README download link](../README.md#launch) still points to the upstream ScikuVRC releases pending a user decision on fork releases, so this workflow does not change it.
+## From source
+
+On Windows, use Python 3.10 or newer with Tk and a graphical session, with Python on your `PATH`.
+Double-click **Launch Benchmark Studio.cmd**, or run `python benchdesk.py` from the repository root.
+Run **Install Collector Support.cmd** once to enable custom benchmarks from a source checkout.
+
+To rebuild the Windows executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder.
+The build writes `dist/Benchmark Studio/Benchmark Studio.exe`.
+For Linux source setup and the standalone Linux binary, see [Linux](#linux) above.
+
+Run the regression suite with `python -m unittest discover -s tests`.
+
+Where to work:
+
+- Desktop entry point, pages, and job coordination: [`benchdesk.py`](../benchdesk.py)
+- Project settings, build and run rules, and result handling: [`bench_core.py`](../bench_core.py)
+- Theme artwork and scroll behavior: [`bench_art.py`](../bench_art.py), [`bench_nebula.py`](../bench_nebula.py), [`bench_scroll.py`](../bench_scroll.py)
+- Bundled kits and artwork: [`assets/`](../assets/), including the [FairBench kit](../assets/fairbench-kit/README.md)
+- Launch and packaging: [`Launch Benchmark Studio.cmd`](../Launch%20Benchmark%20Studio.cmd), [`launch-linux.sh`](../launch-linux.sh), [`Benchmark Studio.spec`](../Benchmark%20Studio.spec)
+- Regression tests: [`tests/`](../tests/)
+- Scroll measurements and report: [`tools/`](../tools/) and the [performance report](../artifacts/SCROLL-PERFORMANCE.md)
+- Maintenance history: [`docs/history/`](history/)
 
 ## Run the bundled kit
 
@@ -137,6 +169,8 @@ Some systems need a C compiler, Python development headers, and Linux API header
    - Downloads and updates change only the queue entry for the affected build.
 5. On **Home**, choose **Run benchmark** or **Resume**.
    - **All queued builds** runs the queue on both console profiles.
+   - While a run is in progress, the status bar shows the current pass from the run log and the elapsed time.
+   - Build catalog, build update, and app update checks pause during a run and resume when it finishes.
    - Leave the run code blank for local testing.
    - PresentMon needs administrator access or a suitably configured Performance Log Users account.
    - The kit can take over game input and capture screenshots while it runs.
@@ -144,6 +178,7 @@ Some systems need a C compiler, Python development headers, and Linux API header
    - Use the session and pass filters to compare matching runs.
    - Select rows to focus the graph or CSV export.
    - Existing actiVIty and UniversalFAIRkit result ZIPs can be imported here.
+   - The FairBench gate receipt overall verdict is PASS, HOLD or REJECT, and REJECT is shown in the danger color. Results also carry the kit version or schema, with a warning when it is missing or does not match, so the run still loads.
 
 In **Settings**, choose **ZIP output folder** to copy completed archives into a separate subfolder for each benchmark session.
 
@@ -219,6 +254,13 @@ Runs without a frame capture can still show process memory.
 Each custom session writes its raw data and result ZIP under the build destination's `benchmark-results` folder.
 
 The studio stores the kit library and project settings under `%LOCALAPPDATA%\Benchmark Studio`.
+
+## Updates and launcher motion
+
+Studio checks GitHub Releases for updates and verifies the package against `SHA256SUMS.txt` before installing.
+
+Use **Settings → Animate launcher** to turn splash, Home, and navigation motion on or off.
+Launcher motion pauses while a benchmark is running.
 
 ## LUNA artwork
 

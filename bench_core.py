@@ -25,9 +25,10 @@ import uuid
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
+from bench_hashes import SHA256_RE, normalize_sha256, parse_sha256sums, virustotal_hash_url
 from bench_versions import is_prerelease_version, parse_semver, version_key
 
 APP_VERSION = '0.3.0'
@@ -51,7 +52,6 @@ ACTIVITY_BUILDS_API = "https://activity.wtf/api/builds"
 ACTIVITY_BUILDS_URL = "https://activity.wtf/builds"
 ACTIVITY_GIT_HOSTS = {"github.com", "gitlab.com", "codeberg.org", "oceanport.site",
                       "git.gtahub.st", "git.leonida.now", "gitgud.io"}
-SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 HASH_CHUNK_BYTES = 65536
 MAX_REVIEW_BYTES = 2 * 1024 * 1024
@@ -62,6 +62,15 @@ MAX_SCAN_ITEMS = 512
 MAX_README_BYTES = 8192
 MAX_GPU_PROBE_REPOS = 50
 MAX_BATCH_BUILDS = 50
+# Extraction/download caps: a crafted archive must not be able to fill the disk or memory.
+MAX_EXTRACT_ENTRIES = 10_000
+MAX_EXTRACT_FILE_BYTES = 256 * 1024 * 1024
+MAX_EXTRACT_TOTAL_BYTES = 1024 ** 3
+MAX_UPDATE_EXTRACT_FILE_BYTES = 512 * 1024 * 1024
+MAX_UPDATE_EXTRACT_TOTAL_BYTES = 2 * 1024 ** 3
+MAX_UPDATE_DOWNLOAD_BYTES = 2 * 1024 ** 3
+MAX_ARCHIVE_DOWNLOAD_BYTES = 256 * 1024 * 1024
+MAX_GATE_RECEIPT_BYTES = 4 * 1024 * 1024
 GPU_VENDORS = ("NVIDIA", "AMD", "Intel")
 SHA_STATUSES = frozenset({"verified", "mismatch", "modified", "unpinned", "missing"})
 _FILE_SHA_CACHE = {}
@@ -79,12 +88,41 @@ TEST_KIT_LABELS = dict(TEST_KITS)
 FAIRBENCH_PROFILES = ("series-s", "series-x")
 FAIRBENCH_RUNNER = "run_fairbench.ps1"
 FAIRBENCH_GATE_KEYS = ("G1", "G2", "G3", "G4", "Item5")
+# run_fairbench.ps1 writes results_screen.json with this schema string.
+EXPECTED_RESULTS_SCREEN_SCHEMA = "fairbench_results_screen_v1"
+FAIRBENCH_MANIFEST_KEYS = ("runId", "profile", "buildName", "commitId", "startedUtc")
+FAIRBENCH_RUN_SUMMARY_KEYS = ("runId", "overallStatus", "failureKind", "stoppedAtPass",
+                              "stopReason", "startedUtc", "finishedUtc", "completedPasses", "skippedPasses")
+FAIR_KEYS = ("consoleValuesHeld", "ranOnOwnSettings", "restored", "findings", "imageDetail")
 LOCAL_BUILD_HELPER_EXES = {
     "presentmon.exe", "benchmark studio.exe", "lunaconsole.exe", "uninstall.exe",
     "unins000.exe", "vcredist_x64.exe", "vcredist_x86.exe", "dxwebsetup.exe",
     "crashreportclient.exe", "crashpad_handler.exe", "createdump.exe",
     "update.exe", "setuphost.exe", "report.exe",
 }
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects that would downgrade an HTTPS download to HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme.lower() != "https":
+            raise ValueError(f"Refusing to follow a redirect to a non-HTTPS URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _https_open(request, timeout=30):
+    """Open an HTTPS request, refusing any redirect to a non-HTTPS URL.
+
+    Shared by every Python download in bench_core so the scheme check lives
+    in one place. The initial URL must already be HTTPS; each redirect hop
+    is re-checked by _HttpsOnlyRedirectHandler.
+    """
+    url = request.full_url if isinstance(request, urllib.request.Request) else str(request)
+    if urlsplit(url).scheme.lower() != "https":
+        raise ValueError(f"Refusing to fetch a non-HTTPS URL: {url}")
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    return opener.open(request, timeout=timeout)
 
 
 def read_text(path):
@@ -132,6 +170,127 @@ def visible_kit_folder(name, game_exe):
     return candidate
 
 
+def _safe_extract_zip(archive, destination, *, max_entries=None, max_total=None, max_file=None):
+    """Extract a ZIP under destination, rejecting traversal, links and oversized payloads."""
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    max_entries = MAX_EXTRACT_ENTRIES if max_entries is None else max_entries
+    max_total = MAX_EXTRACT_TOTAL_BYTES if max_total is None else max_total
+    max_file = MAX_EXTRACT_FILE_BYTES if max_file is None else max_file
+    entries = archive.infolist()
+    if len(entries) > max_entries:
+        raise ValueError("The ZIP contains too many files.")
+    base = destination.resolve()
+    total = 0
+    for entry in entries:
+        path = PurePosixPath(entry.filename.replace("\\", "/"))
+        if (not path.parts or path.is_absolute() or ".." in path.parts
+                or any(re.search(r'[:<>"|?*]', part) or part.rstrip(" .") != part
+                       or PureWindowsPath(part.split(".")[0]).is_reserved() for part in path.parts)
+                or stat.S_ISLNK(entry.external_attr >> 16)):
+            raise ValueError("The ZIP contains an unsupported path.")
+        output = destination.joinpath(*path.parts)
+        if not output.resolve().is_relative_to(base):
+            raise ValueError("The ZIP contains an unsupported path.")
+        if entry.is_dir():
+            output.mkdir(parents=True, exist_ok=True)
+            continue
+        if entry.file_size > max_file or total + entry.file_size > max_total:
+            raise ValueError("The ZIP is too large to extract safely.")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        written = 0
+        with archive.open(entry) as data, output.open("wb") as stream:
+            while chunk := data.read(256 * 1024):
+                written += len(chunk)
+                total += len(chunk)
+                if written > max_file or total > max_total:
+                    raise ValueError("The ZIP is too large to extract safely.")
+                stream.write(chunk)
+    return total
+
+
+def _powershell_single_quote(value):
+    """Single-quoted PowerShell literal: text stays literal, embedded quotes double."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _elevated_broker_command(script_path, working_dir):
+    """Broker command line that relaunches a script elevated in working_dir.
+
+    Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting
+    spaces, so the -File path is explicitly double-quoted inside the literal.
+    """
+    quoted_file = '"' + str(script_path).replace('"', '""') + '"'
+    return (
+        "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
+        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',{_powershell_single_quote(quoted_file)}) "
+        f"-WorkingDirectory {_powershell_single_quote(working_dir)} "
+        "-Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1 }"
+    )
+
+
+def _copy_kit_folder(kit, extracted, *, max_entries=None, max_total=None, max_file=None):
+    """Copy a kit folder under the same caps as ZIP extraction.
+
+    Only directories, regular files and symbolic links that stay inside the
+    kit are copied; links are materialised as copies of their target. Other
+    file types (FIFOs, devices, sockets) are rejected. Hard-linked files are
+    copied per path, so their bytes count once for each path visited.
+    """
+    base = Path(kit).resolve()
+    max_entries = MAX_EXTRACT_ENTRIES if max_entries is None else max_entries
+    max_total = MAX_EXTRACT_TOTAL_BYTES if max_total is None else max_total
+    max_file = MAX_EXTRACT_FILE_BYTES if max_file is None else max_file
+    counts = {"entries": 0, "total": 0}
+
+    def copy_node(source, target, ancestors):
+        info = source.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            resolved = source.resolve()
+            if not resolved.is_relative_to(base):
+                raise ValueError(
+                    "The kit folder contains a symbolic link to a location outside the kit. "
+                    "Remove the link and import again.")
+            try:
+                info = resolved.stat()
+            except OSError:
+                raise ValueError("The kit folder contains an unsupported path.") from None
+            source = resolved
+        if stat.S_ISDIR(info.st_mode):
+            real = source.resolve()
+            if real in ancestors:
+                raise ValueError("The kit folder contains an unsupported path.")
+            target.mkdir(parents=True, exist_ok=True)
+            for child in sorted(source.iterdir(), key=lambda path: path.name):
+                counts["entries"] += 1
+                if counts["entries"] > max_entries:
+                    raise ValueError("The kit folder contains too many files.")
+                copy_node(child, target / child.name, ancestors | {real})
+            try:
+                shutil.copystat(source, target)
+            except OSError:
+                pass
+        elif stat.S_ISREG(info.st_mode):
+            if info.st_size > max_file or counts["total"] + info.st_size > max_total:
+                raise ValueError("The kit folder is too large to import safely.")
+            written = 0
+            with source.open("rb") as data, target.open("wb") as stream:
+                while chunk := data.read(256 * 1024):
+                    written += len(chunk)
+                    counts["total"] += len(chunk)
+                    if written > max_file or counts["total"] > max_total:
+                        raise ValueError("The kit folder is too large to import safely.")
+                    stream.write(chunk)
+            try:
+                shutil.copystat(source, target)
+            except OSError:
+                pass
+        else:
+            raise ValueError("The kit folder contains an unsupported file type.")
+
+    copy_node(Path(kit), Path(extracted), frozenset())
+
+
 def _extract_kit_payload(source, extracted):
     if source.is_dir():
         candidates = [source]
@@ -140,32 +299,17 @@ def _extract_kit_payload(source, extracted):
         kit, mode = locate_kit(candidates)
         if kit == DATA or DATA.is_relative_to(kit):
             raise ValueError("Pick the kit folder itself.")
-        shutil.copytree(kit, extracted)
+        _copy_kit_folder(kit, extracted)
         return mode
     if source.name.lower() == "benchkit.json":
         kit, mode = locate_kit([source.parent])
         if DATA.is_relative_to(kit):
             raise ValueError("Pick a dedicated folder for the kit.")
-        shutil.copytree(kit, extracted)
+        _copy_kit_folder(kit, extracted)
         return mode
     extracted.mkdir()
     with zipfile.ZipFile(source) as archive:
-        for entry in archive.infolist():
-            path = PurePosixPath(entry.filename.replace("\\", "/"))
-            if (not path.parts or path.is_absolute() or ".." in path.parts
-                    or any(re.search(r'[:<>"|?*]', part) or part.rstrip(" .") != part
-                           or Path(part.split(".")[0]).is_reserved() for part in path.parts)
-                    or stat.S_ISLNK(entry.external_attr >> 16)):
-                raise ValueError("The ZIP contains an unsupported path.")
-            output = extracted.joinpath(*path.parts)
-            if not output.resolve().is_relative_to(extracted.resolve()):
-                raise ValueError("The ZIP contains an unsupported path.")
-            if entry.is_dir():
-                output.mkdir(parents=True, exist_ok=True)
-            else:
-                output.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(entry) as data, output.open("wb") as destination:
-                    shutil.copyfileobj(data, destination)
+        _safe_extract_zip(archive, extracted)
     _, mode = locate_kit([extracted, *(p for p in extracted.iterdir() if p.is_dir())])
     return mode
 
@@ -250,17 +394,162 @@ def locate_kit(candidates):
     raise ValueError("No actiVIty kit, FairBench kit or benchkit.json was found at the top of the import.")
 
 
-def initial_state():
-    DATA.mkdir(parents=True, exist_ok=True)
-    path = DATA / "projects.json"
-    stored = read_json(path)
-    if stored is not None:
-        return stored
+# Defaults for project keys a partial/corrupt save may be missing. Mirrors
+# the project dict built by import_kit(), the shape freshly created
+# projects always carry; direct project[...] indexing across the app
+# (name/root/mode/build_dir/game/...) relies on these keys existing.
+PROJECT_DEFAULTS = {
+    "name": "Project", "root": "", "mode": "custom", "kit_mode": "", "build_dir": "",
+    "game": "", "presentmon": "", "source": "", "ref": "", "code": "", "only": "",
+    "catalog_builds": [], "imports": [], "visible": False,
+    "test_kit": "standard", "fairbench_root": "", "run_queue": [], "local_builds": [],
+}
+_PROJECT_STRING_KEYS = ("name", "root", "mode", "kit_mode", "build_dir", "game", "presentmon",
+                        "source", "ref", "code", "only", "fairbench_root")
+_PROJECT_LIST_KEYS = ("catalog_builds", "imports", "run_queue", "local_builds")
+
+
+def _normalize_project(project):
+    for key, default in PROJECT_DEFAULTS.items():
+        if project.get(key) is None:
+            project[key] = list(default) if isinstance(default, list) else default
+    for key in _PROJECT_STRING_KEYS:
+        if not isinstance(project[key], str):
+            project[key] = str(project[key])
+    for key in _PROJECT_LIST_KEYS:
+        if not isinstance(project.get(key), list):
+            project[key] = []
+    # Queue/local-build entries are indexed with .get() by callers.
+    project["run_queue"] = [item for item in project["run_queue"] if isinstance(item, dict)]
+    project["local_builds"] = [item for item in project["local_builds"] if isinstance(item, dict)]
+    project["test_kit"] = normalize_test_kit(project.get("test_kit"))
+    return project
+
+
+def normalize_state(state):
+    """Repair a loaded projects.json dict in place and return it.
+
+    Every existing key is preserved (theme, settings, unknown user data);
+    only missing project fields are filled with import_kit defaults,
+    non-dict project entries are dropped, and the active index is clamped
+    into range (-1 when there are no projects, matching the picker's
+    no-selection value).
+    """
+    if not isinstance(state, dict):
+        state = {}
+    projects = state.get("projects")
+    if not isinstance(projects, list):
+        projects = []
+    projects = [_normalize_project(project) for project in projects if isinstance(project, dict)]
+    state["projects"] = projects
+    try:
+        active = int(state.get("active"))
+    except (TypeError, ValueError, OverflowError):
+        active = 0
+    state["active"] = min(max(active, 0), len(projects) - 1) if projects else -1
+    return state
+
+
+def _decode_json_bytes(raw):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
+def _state_backup_path(path):
+    path = Path(path)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}.bak-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
+def quarantine_state_file(path):
+    """Move an unusable projects.json aside to a timestamped .bak copy.
+
+    Returns the backup path, or None when there is nothing worth keeping
+    (missing/empty file) or the bytes could not be read or copied. An
+    existing backup is never overwritten: name collisions get a counter
+    suffix.
+    """
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not raw.strip():
+        return None
+    backup = _state_backup_path(path)
+    try:
+        backup.write_bytes(raw)
+    except OSError:
+        return None
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return backup
+
+
+def read_saved_state(path=None):
+    """Return the normalized saved state, or None when no usable save exists.
+
+    A missing or empty file simply has no save. Corrupt JSON, undecodable
+    bytes, unreadable files and non-dict top levels are quarantined to a
+    timestamped .bak copy (best effort) and treated as no save, so startup
+    can fall back to a fresh state instead of bricking on the bad file. A
+    valid dict save is returned normalized; the file itself is untouched.
+    """
+    path = Path(path) if path is not None else DATA / "projects.json"
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        quarantine_state_file(path)
+        return None
+    if not raw.strip():
+        return None
+    try:
+        stored = json.loads(_decode_json_bytes(raw))
+    except ValueError:
+        quarantine_state_file(path)
+        return None
+    if not isinstance(stored, dict):
+        quarantine_state_file(path)
+        return None
+    return normalize_state(stored)
+
+
+def _fresh_state(path):
     bundled = import_kit(BUNDLE, "actiVIty FAIRkit", keep_activity=True)
     example = bundled if WINDOWS else create_custom_kit("Linux benchmark")
     state = {"active": 0, "projects": [example], "collector_root": bundled["root"]}
-    write_json(path, state)
+    try:
+        write_json(path, state)
+    except OSError:
+        pass  # Startup continues with the in-memory state.
     return state
+
+
+def load_state(path=None):
+    """Load projects.json, quarantining corrupt saves and starting fresh."""
+    path = Path(path) if path is not None else DATA / "projects.json"
+    saved = read_saved_state(path)
+    if saved is not None:
+        return saved
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return _fresh_state(path)
+
+
+def initial_state():
+    return load_state()
 
 
 def bundled_runner(state):
@@ -293,7 +582,7 @@ def latest_upstream_ref(source, timeout=10):
         req = urllib.request.Request(
             f"https://github.com/{repo}/releases/latest", method="HEAD",
             headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _https_open(req, timeout=timeout) as resp:
             _, tag = release_link(resp.geturl())
         if tag and not re.search(r"[|\s]", tag) and not tag.startswith("-"):
             _LATEST_REF_CACHE[repo] = (tag, now)
@@ -721,7 +1010,7 @@ def fetch_activity_builds(timeout=10):
         ACTIVITY_BUILDS_API,
         headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _https_open(request, timeout=timeout) as response:
         raw = response.read(MAX_REVIEW_BYTES + 1)
     if len(raw) > MAX_REVIEW_BYTES:
         raise ValueError("The actiVIty Builds response is too large.")
@@ -772,7 +1061,35 @@ def parse_activity_builds(payload):
 
 
 def catalog_source_key(source):
-    return source.rstrip("/").removesuffix(".git").casefold()
+    """Canonical key for a catalog source URL, so disguised spellings compare equal."""
+    text = str(source or "").strip()
+    scp = re.fullmatch(r"[^@/\s]+@([^:/\s]+):(.+)", text) if "://" not in text else None
+    if scp:
+        host, path = scp.group(1).lower(), "/" + scp.group(2)
+    else:
+        parsed = urlsplit(text)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return text.rstrip("/").removesuffix(".git").casefold()
+        host = parsed.hostname.lower()
+        if host == "www.github.com":
+            host = "github.com"
+        path = parsed.path
+    segments = []
+    for segment in path.split("/"):
+        segment = unquote(segment)
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(segment)
+    if host == "github.com" and len(segments) > 2:
+        segments = segments[:2]
+    elif segments and segments[-1] == "releases":
+        segments.pop()
+    canonical = f"https://{host}/" + "/".join(segments)
+    return canonical.rstrip("/").removesuffix(".git").casefold()
 
 
 # Builds Studio refuses to download, queue or run, keyed by source repository (any slug a kit gave it) and by catalog id.
@@ -787,8 +1104,12 @@ UNSAFE_BUILD_IDS = {"victory-rtx3050-4gb": "https://github.com/imtaneax/victory-
 def unsafe_build_reason(slug="", source=""):
     if source and (reason := UNSAFE_BUILDS.get(catalog_source_key(str(source)))):
         return reason
-    key = UNSAFE_BUILD_IDS.get(str(slug or "").strip().lower())
-    return UNSAFE_BUILDS.get(key, "") if key else ""
+    slug_key = str(slug or "").strip().lower()
+    for candidate in {slug_key, re.sub(r"-\d+$", "", slug_key)}:
+        key = UNSAFE_BUILD_IDS.get(candidate)
+        if key:
+            return UNSAFE_BUILDS.get(key, "")
+    return ""
 
 
 def refuse_unsafe_builds(root, slugs, sources=None):
@@ -864,11 +1185,11 @@ def probe_github_readme_gpu(owner, repo, timeout=5):
     url = f"https://raw.githubusercontent.com/{owner_s}/{repo_s}/HEAD/README.md"
     request = urllib.request.Request(url, headers={"User-Agent": "LUNA-Benchmark-Studio"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _https_open(request, timeout=timeout) as response:
             readme = response.read(MAX_README_BYTES).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as error:
         return "Unavailable" if error.code == 404 else fallback
-    except (urllib.error.URLError, TimeoutError, OSError, UnicodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, ValueError):
         return fallback
     return infer_gpu_support(f"{owner_s}/{repo_s}\n{readme}")
 
@@ -930,9 +1251,9 @@ def fetch_activity_review(timeout=10, api_url=None):
         headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _https_open(request, timeout=timeout) as response:
             raw = response.read(MAX_REVIEW_BYTES + 1)
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
         raise RuntimeError(f"Could not load the review list: {error}") from error
     if len(raw) > MAX_REVIEW_BYTES:
         raise RuntimeError("The review list exceeded the size limit.")
@@ -954,15 +1275,6 @@ def fetch_activity_review(timeout=10, api_url=None):
     assert isinstance(repos, list)
     synced = payload.get("syncedAt") if isinstance(payload, dict) else ""
     return {"synced_at": str(synced or ""), "repos": repos}
-
-
-def normalize_sha256(value):
-    text = (value or "").strip()
-    if not text:
-        return ""
-    if not SHA256_RE.fullmatch(text):
-        raise ValueError("Expected SHA-256 must be 64 hexadecimal characters.")
-    return text.upper()
 
 
 def file_sha256(path):
@@ -1004,13 +1316,6 @@ def _cached_file_sha256(path):
             _FILE_SHA_CACHE.clear()
         _FILE_SHA_CACHE[key] = digest
     return digest
-
-
-def virustotal_hash_url(sha256):
-    normalized = normalize_sha256(sha256)
-    if not normalized:
-        raise ValueError("Select an item with a computed SHA-256 first.")
-    return f"https://www.virustotal.com/gui/file/{normalized.lower()}"
 
 
 def activity_sha_manifest(root):
@@ -1112,7 +1417,7 @@ def repository_visibility(source):
         headers={"Accept": "application/vnd.github+json", "User-Agent": "LUNA-Benchmark-Studio"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=6) as response:
+        with _https_open(request, timeout=6) as response:
             value = json.loads(response.read(256 * 1024)).get("visibility")
     except urllib.error.HTTPError as error:
         if error.code == 429 or (error.code == 403 and error.headers
@@ -1133,6 +1438,8 @@ def add_catalog_source(project, source, ref="", display_name="", expected_sha=""
     if is_activity_review_url(source):
         raise ValueError("Pick a repository from the review list instead.")
     source, ref = source_revision(source, ref)
+    if reason := unsafe_build_reason("", source):
+        raise ValueError(reason)
     parsed = urlsplit(source)
     if (parsed.scheme != "https" or not parsed.hostname or not parsed.path.strip("/")
             or parsed.username or re.search(r"[|\s]", source)
@@ -1216,7 +1523,7 @@ def configure_activity(project, game_required=True):
     updated = read_text(config)
     for key, value in {"GameExe": project["game"], "BuildsDir": str(work), "BenchPresentMon": pm}.items():
         # Single-quoted PowerShell strings are literal (no variable expansion) and avoid base64 AV heuristics.
-        literal = "'" + value.replace("'", "''") + "'"
+        literal = _powershell_single_quote(value)
         assignment = f"${key} = {literal}"
         updated, count = re.subn(rf"(?m)^\${key}\s*=.*$", lambda _: assignment, updated, count=1)
         if not count:
@@ -1230,6 +1537,17 @@ def build_executable(work, slug, info):
             work / f"{slug}-src" / str(info.get("exe", "")))
 
 
+def _contained_build_executable(work, slug, info):
+    """The executable build-info names, or None when it points outside the build folder."""
+    exe = build_executable(work, slug, info)
+    try:
+        if not exe.resolve().is_relative_to(Path(work).resolve()):
+            return None
+    except OSError:
+        return None
+    return exe
+
+
 def installed_build(work, slug):
     if not work or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
         return None
@@ -1239,7 +1557,8 @@ def installed_build(work, slug):
         return None
     if not isinstance(info, dict) or not info.get("ready"):
         return None
-    return info if build_executable(work, slug, info).is_file() else None
+    exe = _contained_build_executable(work, slug, info)
+    return info if exe is not None and exe.is_file() else None
 
 
 def detect_build_family(exe_path="", source="", name="", info=None):
@@ -1497,8 +1816,8 @@ def record_build_sha(work, slug, expected_sha=""):
     info = read_json(info_path, {})
     if not isinstance(info, dict) or not info.get("ready"):
         raise RuntimeError("Build metadata could not be read for SHA verification.")
-    exe_path = build_executable(work, slug, info)
-    if not exe_path.is_file():
+    exe_path = _contained_build_executable(work, slug, info)
+    if exe_path is None or not exe_path.is_file():
         raise RuntimeError("Compiled build executable could not be found for SHA verification.")
     actual = file_sha256(exe_path)
     assert len(actual) == 64
@@ -1651,9 +1970,13 @@ def add_resilient_network(source):
 function Invoke-ResilientDownload([string]$url, [string]$part) {
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     $ua = 'LUNA-Benchmark-Studio/""" + APP_VERSION + r"""'
+    # Invoke-WebRequest (PS 5.1) has no protocol flag for redirects, so only the
+    # initial URL's scheme can be checked here; Get-Verified's SHA-256 check is
+    # the backstop for anything fetched over a downgraded redirect.
+    if ($url -notlike 'https://*') { Fail "Refusing to download over a non-HTTPS URL: $url" }
     if (Test-Path -LiteralPath $curl) {
         for ($try = 1; $try -le 2; $try++) {
-            $args = @('-fsSL', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
+            $args = @('-fsSL', '--proto', '=https', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
                       '--connect-timeout', '30', '-A', $ua)
             if ($try -eq 1 -and (Test-Path -LiteralPath $part)) { $args += @('--continue-at', '-') }
             elseif (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
@@ -1918,6 +2241,8 @@ def stage_activity_build_setup(project, root, temporary):
                       if name.startswith("activity-bench-kit/fair/") and not name.endswith("/")]
         for name in ("scripts/setup.ps1", "config.ps1", *fair_files):
             path = stage / name
+            if not path.resolve().is_relative_to(stage.resolve()):
+                raise ValueError("The bundled kit contains an unsupported path.")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(bundle.read(f"activity-bench-kit/{name}"))
     (stage / "builds").mkdir()
@@ -1993,8 +2318,13 @@ def build_hit_masm_line_limit(work, slug):
 def _github_get(url, timeout=30, limit=None):
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                    "User-Agent": "LUNA-Benchmark-Studio"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read(limit) if limit else response.read()
+    with _https_open(request, timeout=timeout) as response:
+        if limit:
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError(f"Response from {url} exceeds the size limit.")
+            return data
+        return response.read()
 
 
 def source_has_rust_program(source):
@@ -2022,23 +2352,32 @@ def restore_release_source(work, slug, row, fetch=_github_get):
     sums = fetch(assets["SHA256SUMS.txt"], limit=64 * 1024).decode("utf-8", "replace")
     expected = next((line.split()[0].lower() for line in sums.splitlines()
                      if len(line.split()) == 2 and line.split()[1].lstrip("*") == name), "")
-    data = fetch(assets[name], timeout=120)
+    data = fetch(assets[name], timeout=120, limit=MAX_ARCHIVE_DOWNLOAD_BYTES)
     if not re.fullmatch(r"[0-9a-f]{64}", expected) or hashlib.sha256(data).hexdigest() != expected:
         raise ValueError(f"{name} from {repo}'s release does not match its SHA256SUMS.txt.")
     base = source.resolve()
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        names = [info.filename for info in archive.infolist() if not info.is_dir()]
+        names = [info.filename.replace("\\", "/") for info in archive.infolist() if not info.is_dir()]
         tops = {n.split("/", 1)[0] for n in names}
         strip = (tops.pop() + "/") if len(tops) == 1 and all("/" in n for n in names) else ""
-        for info in archive.infolist():
-            rel = info.filename[len(strip):] if info.filename.startswith(strip) else info.filename
-            if info.is_dir() or not rel or rel.split("/", 1)[0] == ".git":
-                continue
-            dest = (base / rel).resolve()
-            if base not in dest.parents:
-                raise ValueError(f"{name} contains an unsafe path: {info.filename}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(archive.read(info))
+        # Validate and extract under a scratch folder first, so a hostile entry
+        # rejects the whole archive before anything lands in the checkout.
+        with tempfile.TemporaryDirectory() as temporary:
+            extracted = Path(temporary)
+            _safe_extract_zip(archive, extracted)
+            for payload in sorted(extracted.rglob("*")):
+                if not payload.is_file():
+                    continue
+                rel = payload.relative_to(extracted).as_posix()
+                if strip and rel.startswith(strip):
+                    rel = rel[len(strip):]
+                if not rel or rel.split("/", 1)[0] == ".git":
+                    continue
+                dest = (base / rel).resolve()
+                if not dest.is_relative_to(base):
+                    raise ValueError(f"{name} contains an unsafe path: {rel}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(payload, dest)
     if not source_has_rust_program(source):
         raise ValueError(f"{name} from {repo}'s release has no Rust program either.")
     return f"{release.get('tag_name', 'latest')}/{name}"
@@ -2145,7 +2484,7 @@ def fetch_agility_runtime(work, minor, fetch=_github_get):
     if entry.get("packageHashAlgorithm", "").upper() != "SHA512":
         raise ValueError("NuGet's catalog gave no SHA-512 for the Agility SDK package.")
     package = fetch(f"https://api.nuget.org/v3-flatcontainer/{AGILITY_PACKAGE}/{version}/{AGILITY_PACKAGE}.{version}.nupkg",
-                    timeout=120)
+                    timeout=120, limit=MAX_ARCHIVE_DOWNLOAD_BYTES)
     if base64.b64encode(hashlib.sha512(package).digest()).decode() != entry.get("packageHash"):
         raise ValueError(f"The Agility SDK {version} package does not match NuGet's catalog hash.")
     cache.mkdir(parents=True, exist_ok=True)
@@ -2194,6 +2533,8 @@ def ensure_agility_runtimes(work, slug, info, fetch=_github_get):
 
 
 def install_activity_build(project, row, revision, log):
+    if len(row) > 2 and (reason := unsafe_build_reason(row[0], row[2])):
+        raise ValueError(reason)
     slug = row[0]
     revision = revision or resolve_catalog_ref(row)
     root, work = configure_activity(project, game_required=False)
@@ -2471,6 +2812,7 @@ def prepare_activity_run(project, fresh):
         names.append(only)
     if not names or (only and only not in names):
         raise ValueError("Open Builds and download a build or use Finish setup to register it with this kit.")
+    refuse_unsafe_builds(root, [only] if only else names)
     catalog_rows = {row[0]: row for row in catalog(root)}
     unavailable = [slug for slug in ([only] if only else names)
                    if slug in catalog_rows and not resolve_build(project, slug)]
@@ -2743,22 +3085,207 @@ def start_fairbench_run(project, item=None, *, elevated=False, fairbench_root=No
     _record_run_marker(root)
     started = time.time()
     if elevated:
-        quoted_file = '"' + str(wrapper).replace('"', '""') + '"'
-        escaped = quoted_file.replace("'", "''")
-        escaped_root = str(root).replace("'", "''")
-        broker = (
-            "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
-            f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "
-            f"-WorkingDirectory '{escaped_root}' "
-            "-Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1 }"
-        )
+        broker = _elevated_broker_command(wrapper, root)
         proc = subprocess.Popen([POWERSHELL, "-NoProfile", "-Command", broker], cwd=root, creationflags=HIDDEN)
     else:
         proc = subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=HIDDEN)
-    return {"proc": proc, "log": log_path, "root": root, "params": plan["params"],
+    return {"proc": proc, "log": log_path, "root": root, "params": plan["params"], "stamp": stamp,
             "payload": payload, "wrapper": wrapper, "started": started,
             "item_id": (item or {}).get("id", ""), "project_root": str(kit_root),
             "profile": plan["profile"], "slug": plan["slug"], "build_name": plan["build_name"]}
+
+
+# PowerShell run logs (FairBench `*>`, actiVIty Tee-Object) may be UTF-16LE.
+_TAIL_NEWLINES = {"utf-16-le": b"\n\x00", "utf-16-be": b"\x00\n", "utf-8": b"\n"}
+_RUN_STEP_RE = re.compile(r"^=== |^--- |Starting Pass|measurement completed|bench finished|Finalizing|QUEUE EMPTY", re.I)
+_RUN_SPAM_RE = re.compile(r"Telemetry fps=|In world after|Menu dismiss:", re.I)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class LogTailer:
+    """Incrementally read new lines from a growing log file.
+
+    Tracks the file identity and byte offset so each read touches only new
+    bytes. Truncation, replacement, or a missing file reset the read instead
+    of raising. Only the last `max_lines` completed lines are retained.
+
+    Same-inode in-place rewrites (truncate and rewrite between polls) are
+    detected with a documented rule, checked in order on every read:
+
+    1. a different file identity, or a size smaller than the consumed
+       offset, resets the read;
+    2. a changed ``mtime_ns`` with a size no larger than the last known
+       size resets the read, because a plain append can only grow the
+       file (this catches same-size and shrink rewrites);
+    3. otherwise the sampled head and tail bytes already consumed are
+       compared against the file; any mismatch resets the read. Appends
+       never alter consumed bytes, so this proves a rewrite that grew
+       past the offset between polls without disturbing normal appends.
+    """
+
+    _SAMPLE_BYTES = 4096
+
+    def __init__(self, path=None, max_lines=200):
+        self.max_lines = max(1, int(max_lines))
+        self._path = Path(path) if path else None
+        self._reset()
+
+    def _reset(self):
+        self._offset = 0
+        self._pending = b""
+        self._lines = []
+        self._encoding = None
+        self._identity = None
+        self._mtime_ns = None
+        self._known_size = 0
+        self._head_sample = b""
+        self._tail_sample = b""
+
+    def retarget(self, path):
+        new = Path(path) if path else None
+        if new is not None and self._path is not None and str(new) == str(self._path):
+            return
+        self._path = new
+        self._reset()
+
+    def tail_lines(self):
+        return list(self._lines)
+
+    def _consumed_prefix_changed(self):
+        """True when bytes already consumed no longer match the file.
+
+        Compares the sampled head (first consumed bytes) and tail (last
+        consumed bytes) ranges. Normal appends leave both ranges intact,
+        while an in-place rewrite that grew past the offset between polls
+        changes at least the head of any file rewritten from the start.
+        """
+        ranges = []
+        if self._head_sample:
+            ranges.append((0, self._head_sample))
+        if self._tail_sample:
+            ranges.append((self._offset - len(self._tail_sample), self._tail_sample))
+        if not ranges:
+            return False
+        try:
+            with self._path.open("rb") as stream:
+                for start, expected in ranges:
+                    stream.seek(start)
+                    if stream.read(len(expected)) != expected:
+                        return True
+        except OSError:
+            return True
+        return False
+
+    def read_new(self):
+        """Return lines completed since the last call; empty when there are none."""
+        if self._path is None:
+            return []
+        try:
+            info = self._path.stat()
+        except OSError:
+            return []
+        identity = (info.st_dev, info.st_ino)
+        rewritten = False
+        if identity == self._identity and self._offset:
+            if info.st_size < self._offset:
+                rewritten = True
+            elif info.st_mtime_ns != self._mtime_ns and info.st_size <= self._known_size:
+                rewritten = True
+            elif self._consumed_prefix_changed():
+                rewritten = True
+        if identity != self._identity or rewritten:
+            self._reset()
+            self._identity = identity
+        self._mtime_ns = info.st_mtime_ns
+        self._known_size = info.st_size
+        if info.st_size <= self._offset:
+            return []
+        try:
+            with self._path.open("rb") as stream:
+                stream.seek(self._offset)
+                chunk = stream.read()
+        except OSError:
+            return []
+        if not chunk:
+            return []
+        self._offset += len(chunk)
+        if len(self._head_sample) < self._SAMPLE_BYTES:
+            self._head_sample = (self._head_sample + chunk)[:self._SAMPLE_BYTES]
+        self._tail_sample = (self._tail_sample + chunk)[-self._SAMPLE_BYTES:]
+        return self._consume(self._pending + chunk)
+
+    @staticmethod
+    def _detect_encoding(data):
+        # None means "too few bytes yet to rule out a split BOM".
+        boms = (b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf")
+        if len(data) < 3 and any(bom.startswith(data) for bom in boms):
+            return None
+        if data.startswith(b"\xff\xfe"):
+            return "utf-16-le", 2
+        if data.startswith(b"\xfe\xff"):
+            return "utf-16-be", 2
+        if data.startswith(b"\xef\xbb\xbf"):
+            return "utf-8", 3
+        return "utf-8", 0
+
+    def _consume(self, data):
+        if self._encoding is None:
+            detected = self._detect_encoding(data)
+            if detected is None:
+                self._pending = data
+                return []
+            self._encoding, bom = detected
+            data = data[bom:]
+        newline = _TAIL_NEWLINES[self._encoding]
+        cut = data.rfind(newline)
+        if cut < 0:
+            self._pending = data
+            if len(data) > 65536:  # Flush one huge unterminated line instead of growing forever.
+                self._pending = b""
+                return self._emit(data.decode(self._encoding, errors="replace"))
+            return []
+        self._pending = data[cut + len(newline):]
+        return self._emit(data[:cut + len(newline)].decode(self._encoding, errors="replace"))
+
+    def _emit(self, text):
+        lines = [line.rstrip("\r") for line in text.splitlines()]
+        self._lines.extend(lines)
+        del self._lines[:-self.max_lines]
+        return lines
+
+
+def _sanitize_run_line(text):
+    cleaned = _ANSI_RE.sub(" ", str(text))
+    cleaned = "".join(char if char == " " or ord(char) >= 32 else " " for char in cleaned)
+    return " ".join(cleaned.split())
+
+
+def _trim_run_line(text, limit):
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def run_phase_line(lines, limit=100):
+    """Pick a short current-step line from recent run-log lines.
+
+    Step headers (FairBench pass banners, campaign finish lines) win over the
+    newest line; frequent telemetry lines are skipped unless nothing else is
+    available. The result is sanitized to one trimmed line.
+    """
+    clean = [line for line in (_sanitize_run_line(line) for line in lines or []) if line]
+    for line in reversed(clean):
+        if _RUN_STEP_RE.search(line):
+            return _trim_run_line(line, limit)
+    for line in reversed(clean):
+        if not _RUN_SPAM_RE.search(line):
+            return _trim_run_line(line, limit)
+    return _trim_run_line(clean[-1], limit) if clean else ""
+
+
+def format_elapsed(seconds):
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
 
 
 RUN_GROWTH_LIMIT_GB = 20
@@ -2902,12 +3429,106 @@ def parse_fairbench_output(text):
     return {"zip": clean_path(zips), "cancelled": clean_path(cancelled)}
 
 
-def _latest_fairbench_ready(zip_path, since=0.0):
-    folder = Path(zip_path).parent if zip_path else None
-    if not folder or not folder.is_dir():
+def _fairbench_stamp(run_info, log_path):
+    """The run stamp/id known for THIS run, or "" when none is known."""
+    if isinstance(run_info, dict):
+        for key in ("run_id", "runId", "stamp", "run_stamp"):
+            value = str(run_info.get(key) or "")
+            if value:
+                return value
+    stem = Path(log_path).stem if log_path else ""
+    stamp = stem[len("fairbench_"):] if stem.startswith("fairbench_") else ""
+    return stamp if re.fullmatch(r"[0-9_]+", stamp or "") else ""
+
+
+def _fairbench_run_id(run_info):
+    if isinstance(run_info, dict):
+        return str(run_info.get("run_id") or run_info.get("runId") or "")
+    return ""
+
+
+def _ready_matches_run(ready_path, stamp="", run_id=""):
+    stem = ready_path.stem
+    if run_id:
+        return stem == run_id
+    if stamp:
+        return stem.endswith("_" + stamp) or stamp in stem
+    return False
+
+
+def _latest_fairbench_ready(zip_path, since=0.0, root=None, stamp="", run_id=""):
+    # The kit writes <runId>.ready only into out/ (run_fairbench.ps1) and
+    # mirrors the ZIP into out/, zips/ and %TEMP%. When the ZIP came from
+    # the zips/ mirror, its .ready is in the sibling out/ folder, so search
+    # the ZIP's own folder plus both kit folders.
+    folders = []
+    if zip_path:
+        folders.append(Path(zip_path).parent)
+    if root:
+        folders.extend([Path(root) / "out", Path(root) / "zips"])
+    candidates = []
+    seen = set()
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for path in folder.glob("*.ready"):
+            if path.is_file() and path.stat().st_mtime >= since - 2 and str(path) not in seen:
+                seen.add(str(path))
+                candidates.append(path)
+    if not candidates:
         return None
-    ready = [p for p in folder.glob("*.ready") if p.is_file() and p.stat().st_mtime >= since - 2]
-    return max(ready, key=lambda p: p.stat().st_mtime) if ready else None
+    by_mtime = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
+    if stamp or run_id:
+        matched = [p for p in by_mtime if _ready_matches_run(p, stamp, run_id)]
+        if matched:
+            return matched[0]
+    if zip_path:
+        zip_name = Path(zip_path).name
+        zip_stem = Path(zip_path).stem
+        for path in by_mtime:
+            data = read_json(path, {}) or {}
+            pointed = str(data.get("zipPath") or "")
+            if pointed and Path(pointed).name == zip_name:
+                return path
+            if zip_stem and path.stem.startswith(zip_stem):
+                return path
+    return by_mtime[0]
+
+
+def _subset(data, keys):
+    return {key: data[key] for key in keys if isinstance(data, dict) and key in data}
+
+
+def _fairbench_zip_json(zip_path, wanted):
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            names = archive.namelist()
+            entry = wanted if wanted in names else next(
+                (name for name in names if name.endswith("/" + wanted)), "")
+            if not entry:
+                return {}
+            data = json.loads(archive.read(entry).decode("utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return {}
+
+
+def _kit_warning(schema, activity_kit, fairbench_context, benchkit_warning=""):
+    """Non-fatal kit version/schema warning; "" when the fields check out."""
+    warnings = [benchkit_warning] if benchkit_warning else []
+    if fairbench_context:
+        if not schema:
+            warnings.append(f"FairBench results screen schema is missing; expected "
+                            f"'{EXPECTED_RESULTS_SCREEN_SCHEMA}'.")
+        elif schema != EXPECTED_RESULTS_SCREEN_SCHEMA:
+            warnings.append(f"FairBench results screen schema {schema!r} does not match expected "
+                            f"'{EXPECTED_RESULTS_SCREEN_SCHEMA}'.")
+    elif activity_kit:
+        pass
+    elif fairbench_context is False and activity_kit == "":
+        warnings.append("No kit version information found in this result (no run-info kit "
+                        "string and no FairBench results screen schema).")
+    return "; ".join(w for w in warnings if w)
 
 
 def collect_fairbench_result(run_info, exit_code, project=None):
@@ -2918,15 +3539,31 @@ def collect_fairbench_result(run_info, exit_code, project=None):
     parsed = parse_fairbench_output(text)
     zip_path = Path(parsed["zip"]) if parsed["zip"] else None
     failed_dir = Path(parsed["cancelled"]) if parsed["cancelled"] else None
+    stamp = _fairbench_stamp(run_info, log_path)
+    run_id = _fairbench_run_id(run_info)
+    benchkit_warning = ""
+    benchkit = root / "benchkit.json"
+    if benchkit.is_file():
+        manifest_doc = read_json(benchkit)
+        if not isinstance(manifest_doc, dict) or manifest_doc.get("version") != 1:
+            benchkit_warning = "benchkit.json in the FairBench kit folder is not a JSON object with version 1."
     base = {"log": str(log_path), "root": str(root), "exit_code": exit_code,
-            "item_id": run_info.get("item_id", ""), "log_text": text}
+            "item_id": run_info.get("item_id", ""), "log_text": text,
+            "kit_version": "", "schema": "", "kit_warning": benchkit_warning,
+            "manifest": {}, "run_summary": {}}
+    # The kit writes no exit statement, so a cancelled run can still exit 0.
+    # The FAIRBENCH_CANCELLED marker wins over the exit code and over any ZIP.
     if exit_code != 0 or parsed["cancelled"]:
         if not failed_dir or not failed_dir.is_dir():
             failed_root = root / "failed_runs"
             dirs = [p for p in failed_root.glob("*") if p.is_dir() and p.stat().st_mtime >= run_info.get("started", 0) - 5]
             failed_dir = max(dirs, key=lambda p: p.stat().st_mtime) if dirs else None
         status = "CANCELLED" if (parsed["cancelled"] or exit_code != 0) else "INVALID"
-        return {**base, "status": status,
+        manifest = _subset(read_json(failed_dir / "manifest.json", {}) if failed_dir else {},
+                           FAIRBENCH_MANIFEST_KEYS)
+        summary = _subset(read_json(failed_dir / "run_summary.json", {}) if failed_dir else {},
+                          FAIRBENCH_RUN_SUMMARY_KEYS)
+        return {**base, "status": status, "manifest": manifest, "run_summary": summary,
                 "zip_path": "", "failed_run_dir": str(failed_dir) if failed_dir else "",
                 "reason": (f"FairBench cancelled; see failed_runs logs" if parsed["cancelled"]
                            else f"FairBench run ended with exit code {exit_code}")}
@@ -2937,30 +3574,48 @@ def collect_fairbench_result(run_info, exit_code, project=None):
             time.sleep(0.15)
         zip_path = final_zip if final_zip.is_file() else zip_path
     if not zip_path or not zip_path.is_file():
-        # Fallback: pull from runner output directory using atomic .ready markers / newest zip.
+        # Fallback: pull from the runner output folders using .ready markers.
+        # The kit writes <runId>.ready only into out/ and mirrors the ZIP
+        # into out/ and zips/, so check both parents for the marker.
+        ready_files = []
+        zips = []
         for folder in (root / "out", root / "zips"):
             if not folder.is_dir():
                 continue
-            ready_files = sorted((p for p in folder.glob("*.ready") if p.is_file()
-                                  and p.stat().st_mtime >= run_info.get("started", 0) - 5),
-                                 key=lambda p: p.stat().st_mtime, reverse=True)
-            if ready_files:
-                ready_data = read_json(ready_files[0], {}) or {}
+            ready_files.extend(p for p in folder.glob("*.ready") if p.is_file()
+                               and p.stat().st_mtime >= run_info.get("started", 0) - 5)
+            zips.extend(p for p in folder.glob("*.zip") if p.is_file()
+                        and p.stat().st_mtime >= run_info.get("started", 0) - 5)
+        ready_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        zips.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        if stamp or run_id:
+            # This run's stamp is known: only its own .ready may be used.
+            # Never fall back to a different run's newest ZIP.
+            for ready_file in ready_files:
+                if not _ready_matches_run(ready_file, stamp, run_id):
+                    continue
+                ready_data = read_json(ready_file, {}) or {}
+                if run_id and str(ready_data.get("runId") or "") not in ("", run_id):
+                    continue
                 candidate = Path(ready_data.get("zipPath") or "")
                 if candidate.is_file():
                     zip_path = candidate
                     break
-            zips = sorted((p for p in folder.glob("*.zip") if p.is_file()
-                           and p.stat().st_mtime >= run_info.get("started", 0) - 5),
-                          key=lambda p: p.stat().st_mtime, reverse=True)
-            if zips:
+        else:
+            for ready_file in ready_files:
+                ready_data = read_json(ready_file, {}) or {}
+                candidate = Path(ready_data.get("zipPath") or "")
+                if candidate.is_file():
+                    zip_path = candidate
+                    break
+            if not zip_path and zips:
                 zip_path = zips[0]
-                break
     if not zip_path or not zip_path.is_file():
         return {**base, "status": "INVALID", "zip_path": "", "failed_run_dir": "",
                 "reason": "FairBench finished without a final result ZIP."}
     wait_for_file_stable(zip_path, timeout=20, settle=0.4)
-    ready_path = _latest_fairbench_ready(zip_path, since=run_info.get("started", 0))
+    ready_path = _latest_fairbench_ready(zip_path, since=run_info.get("started", 0),
+                                         root=root, stamp=stamp, run_id=run_id)
     ready = read_json(ready_path, {}) if ready_path else {}
     if ready and ready.get("overallStatus") not in (None, "COMPLETED"):
         failed_root = root / "failed_runs"
@@ -2970,9 +3625,15 @@ def collect_fairbench_result(run_info, exit_code, project=None):
     if not zipfile.is_zipfile(zip_path):
         return {**base, "status": "INVALID", "zip_path": "", "failed_run_dir": "",
                 "reason": "FairBench result ZIP is not readable.", "overall_status": ready.get("overallStatus", "")}
+    screen = _fairbench_zip_json(zip_path, "results_screen.json")
+    schema = str(screen.get("schema") or "")
+    warning = _kit_warning(schema, "", True, benchkit_warning)
     return {**base, "status": "COMPLETED", "zip_path": str(zip_path),
             "failed_run_dir": "", "overall_status": ready.get("overallStatus", "COMPLETED"),
-            "ready_path": str(ready_path) if ready_path else "", "reason": "completed"}
+            "ready_path": str(ready_path) if ready_path else "", "reason": "completed",
+            "kit_version": schema, "schema": schema, "kit_warning": warning,
+            "manifest": _subset(_fairbench_zip_json(zip_path, "manifest.json"), FAIRBENCH_MANIFEST_KEYS),
+            "run_summary": _subset(_fairbench_zip_json(zip_path, "run_summary.json"), FAIRBENCH_RUN_SUMMARY_KEYS)}
 
 
 def pull_fairbench_result(project, result):
@@ -2992,7 +3653,8 @@ def pull_fairbench_result(project, result):
         imports = list(dict.fromkeys([*project.get("imports", []), str(imported)]))
         project["imports"] = imports
         project["fairbench_last"] = {key: result.get(key, "") for key in
-                                     ("status", "zip_path", "failed_run_dir", "reason", "overall_status")}
+                                     ("status", "zip_path", "failed_run_dir", "reason", "overall_status",
+                                      "kit_version", "schema", "kit_warning")}
     return str(imported)
 
 
@@ -3023,26 +3685,57 @@ def fairbench_failed_runs(root_or_project=None, limit=20):
 
 
 def read_fairbench_gates(source):
-    """Read gate_receipt.json and fair.json from a result folder or ZIP."""
+    """Read gate_receipt.json and fair.json from a result folder or ZIP.
+
+    Also reads the kit identifying files both kits pack beside the results:
+    FairBench manifest.json/run_summary.json/results_screen.json and the
+    actiVIty run-info.json (whose ``kit`` string is the kit version stamp).
+    """
     if not source:
         return {}
     source = Path(source)
     screen = {}
+    manifest = {}
+    summary = {}
+    run_info = {}
     if source.is_dir():
         gate = read_json(source / "gate_receipt.json", {}) or {}
         fair = read_json(source / "fair.json", {}) or {}
         screen = read_json(source / "results_screen.json", {}) or {}
+        manifest = read_json(source / "manifest.json", {}) or {}
+        summary = read_json(source / "run_summary.json", {}) or {}
+        run_info = (read_json(source / "run-info.json", {}) or
+                    read_json(source.parent / "run-info.json", {}) or {})
     elif source.is_file() and source.suffix.lower() == ".zip":
         gate, fair, screen = {}, {}, {}
         try:
             with zipfile.ZipFile(source) as archive:
+                def load(name):
+                    info = archive.getinfo(name)
+                    if info.file_size > MAX_GATE_RECEIPT_BYTES:
+                        return {}
+                    return json.loads(archive.read(name).decode("utf-8-sig"))
                 names = set(archive.namelist())
-                if "gate_receipt.json" in names:
-                    gate = json.loads(archive.read("gate_receipt.json").decode("utf-8-sig"))
-                if "fair.json" in names:
-                    fair = json.loads(archive.read("fair.json").decode("utf-8-sig"))
-                if "results_screen.json" in names:
-                    screen = json.loads(archive.read("results_screen.json").decode("utf-8-sig"))
+                def wanted(name):
+                    if name in names:
+                        entry = name
+                    else:
+                        entry = next((n for n in names if n.endswith("/" + name)), "")
+                    if not entry:
+                        return {}
+                    if archive.getinfo(entry).file_size > MAX_GATE_RECEIPT_BYTES:
+                        return {}
+                    try:
+                        data = json.loads(archive.read(entry).decode("utf-8-sig"))
+                    except (ValueError, UnicodeError):
+                        return {}
+                    return data if isinstance(data, dict) else {}
+                gate = wanted("gate_receipt.json")
+                fair = wanted("fair.json")
+                screen = wanted("results_screen.json")
+                manifest = wanted("manifest.json")
+                summary = wanted("run_summary.json")
+                run_info = wanted("run-info.json")
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             return {}
     else:
@@ -3050,14 +3743,28 @@ def read_fairbench_gates(source):
     gates = gate.get("gates") if isinstance(gate, dict) else {}
     if not isinstance(gates, dict):
         gates = {}
+    fair = fair if isinstance(fair, dict) else {}
+    screen = screen if isinstance(screen, dict) else {}
+    manifest = manifest if isinstance(manifest, dict) else {}
+    summary = summary if isinstance(summary, dict) else {}
+    run_info = run_info if isinstance(run_info, dict) else {}
+    schema = str(screen.get("schema") or "")
+    activity_kit = str(run_info.get("kit") or "")
+    fairbench_context = bool(screen or manifest or summary)
     return {"gate_overall": gate.get("overall", "") if isinstance(gate, dict) else "",
             "run_status": gate.get("runStatus", "") if isinstance(gate, dict) else "",
             "gates": {key: (gates.get(key) or {}).get("status", "") if isinstance(gates.get(key), dict) else ""
                       for key in FAIRBENCH_GATE_KEYS},
-            "console_values_held": fair.get("consoleValuesHeld") if isinstance(fair, dict) else None,
+            "console_values_held": fair.get("consoleValuesHeld"),
             "gate_receipt": gate if isinstance(gate, dict) else {},
-            "fair": fair if isinstance(fair, dict) else {},
-            "results_screen": screen if isinstance(screen, dict) else {}}
+            "fair": fair,
+            "fair_merged": {key: fair[key] for key in FAIR_KEYS if key in fair},
+            "results_screen": screen,
+            "manifest": _subset(manifest, FAIRBENCH_MANIFEST_KEYS),
+            "run_summary": _subset(summary, FAIRBENCH_RUN_SUMMARY_KEYS),
+            "kit_version": activity_kit or schema,
+            "schema": schema,
+            "kit_warning": _kit_warning(schema, activity_kit, fairbench_context)}
 
 
 def repair_activity_pass_launcher(root):
@@ -3277,16 +3984,7 @@ try {
     _record_run_marker(root)
     if not elevated:
         return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=HIDDEN)
-    # Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting spaces, so quote -File explicitly.
-    quoted_file = '"' + str(launcher_path).replace('"', '""') + '"'
-    escaped = quoted_file.replace("'", "''")
-    escaped_root = str(root).replace("'", "''")
-    broker = (
-        "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
-        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "
-        f"-WorkingDirectory '{escaped_root}' "
-        "-Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1 }"
-    )
+    broker = _elevated_broker_command(launcher_path, root)
     return subprocess.Popen([POWERSHELL, "-NoProfile", "-Command", broker],
                             cwd=root, creationflags=HIDDEN)
 
@@ -3531,8 +4229,14 @@ def _attach_gate_extras(records, extras):
         record["gates"] = dict(extras.get("gates") or {})
         record["gate_overall"] = extras.get("gate_overall", "")
         record["console_values_held"] = extras.get("console_values_held")
+        record["fair"] = dict(extras.get("fair_merged") or {})
+        record["kit_version"] = extras.get("kit_version", "")
+        record["schema"] = extras.get("schema", "")
+        record["kit_warning"] = extras.get("kit_warning", "")
         record["fairbench"] = {"gate_receipt": extras.get("gate_receipt", {}), "fair": extras.get("fair", {}),
-                               "results_screen": extras.get("results_screen", {})}
+                               "results_screen": extras.get("results_screen", {}),
+                               "manifest": extras.get("manifest", {}),
+                               "run_summary": extras.get("run_summary", {})}
     return records
 
 
@@ -3991,15 +4695,6 @@ def latest_gpu_reset():
         return None
 
 
-def parse_sha256sums(text):
-    hashes = {}
-    for line in (text or "").splitlines():
-        match = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
-        if match:
-            hashes[match.group(2).strip()] = match.group(1).lower()
-    return hashes
-
-
 def _platform_release_asset(version):
     if WINDOWS:
         return f"Benchmark-Studio-{version}-win-x64.zip"
@@ -4059,7 +4754,7 @@ def _latest_release_via_api(repo, headers, timeout=12):
         req = urllib.request.Request(
             f"https://api.github.com/repos/{repo}/releases/latest",
             headers={**headers, "Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _https_open(req, timeout=timeout) as resp:
             item = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
         if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
             return None, ""
@@ -4085,7 +4780,7 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         api_headers = {**headers, "Accept": "application/vnd.github+json"}
         req = urllib.request.Request(api_url, headers=api_headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _https_open(req, timeout=timeout) as resp:
                 releases = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as error:
             if error.code in (403, 429):
@@ -4113,12 +4808,12 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         latest_url = f"https://github.com/{repo}/releases/latest"
         req = urllib.request.Request(latest_url, method="HEAD", headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _https_open(req, timeout=timeout) as resp:
                 final_url = resp.geturl()
         except urllib.error.HTTPError as err:
             if err.code == 405:
                 req = urllib.request.Request(latest_url, headers=headers)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with _https_open(req, timeout=timeout) as resp:
                     final_url = resp.geturl()
             else:
                 raise
@@ -4149,7 +4844,7 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
     if asset_name:
         try:
             sums_req = urllib.request.Request(f"{base}/SHA256SUMS.txt", headers=headers)
-            with urllib.request.urlopen(sums_req, timeout=timeout) as resp:
+            with _https_open(sums_req, timeout=timeout) as resp:
                 sums_text = resp.read(65536).decode("utf-8", errors="replace")
             sums = parse_sha256sums(sums_text)
             if WINDOWS and not prerelease and asset_name not in sums:
@@ -4186,6 +4881,9 @@ def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
     asset_name = update_info.get("asset_name") or ""
     if not asset_url or not asset_name or Path(asset_name).name != asset_name:
         raise RuntimeError("No downloadable package is available for this platform.")
+    parsed_url = urlsplit(asset_url)
+    if parsed_url.scheme.lower() != "https" or not parsed_url.hostname:
+        raise RuntimeError("The update download URL must be an HTTPS URL.")
     expected = normalize_sha256(update_info.get("sha256")).lower()
     if not expected:
         raise RuntimeError("The release is missing a SHA-256 checksum for this package.")
@@ -4199,7 +4897,7 @@ def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
         part = None
         try:
             hasher = hashlib.sha256()
-            with urllib.request.urlopen(req, timeout=timeout) as resp, tempfile.NamedTemporaryFile(
+            with _https_open(req, timeout=timeout) as resp, tempfile.NamedTemporaryFile(
                 dir=folder, prefix=".update-", suffix=".part", delete=False
             ) as stream:
                 part = Path(stream.name)
@@ -4212,6 +4910,8 @@ def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
                     stream.write(chunk)
                     hasher.update(chunk)
                     downloaded += len(chunk)
+                    if downloaded > MAX_UPDATE_DOWNLOAD_BYTES:
+                        raise RuntimeError("Downloaded update exceeds the size limit and was discarded.")
                     if progress:
                         progress(downloaded, total)
             if total and downloaded != total:
@@ -4292,7 +4992,8 @@ def _extract_update_zip(zip_path, destination=None):
     root = Path(tempfile.mkdtemp(prefix=f"{zip_path.stem}-extracted-", dir=updates))
     try:
         with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(root)
+            _safe_extract_zip(archive, root, max_total=MAX_UPDATE_EXTRACT_TOTAL_BYTES,
+                             max_file=MAX_UPDATE_EXTRACT_FILE_BYTES)
         appdir = root if (root / "Benchmark Studio.exe").is_file() else None
         if appdir is None:
             candidates = [folder for folder in root.iterdir()
@@ -4327,8 +5028,19 @@ def _apply_linux_update(archive_path, target_exe):
             runtime_path = binary_path.parent / "_internal"
             payload = workspace / "payload"
             files = [m for m in members if PurePosixPath(m.name).is_relative_to(runtime_path)]
-            tar.extractall(payload, [binary, *files], filter="data")
+            selected = [binary, *files]
+            if len(members) > MAX_EXTRACT_ENTRIES:
+                raise RuntimeError("Update archive contains too many files.")
+            for member in selected:
+                member_path = PurePosixPath(member.name)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    raise RuntimeError(f"Update archive contains an unsafe path: {member.name}")
+            if sum(member.size for member in selected) > MAX_UPDATE_EXTRACT_TOTAL_BYTES:
+                raise RuntimeError("Update archive is too large to extract safely.")
+            tar.extractall(payload, selected, filter="data")
         staged = payload / binary_path
+        if not staged.resolve().is_relative_to(payload.resolve()):
+            raise RuntimeError("Update archive contains an unsafe path.")
         staged.chmod(0o755)
         sha = file_sha256(archive_path).lower()
         os.link(target_exe, old_exe)

@@ -38,3 +38,10 @@ PyInstaller spec when shipping.
 The 43-test count above is stale. It described `tests.test_studio` only, at the time of the 0.1.5.1 fix.
 
 At the 2026-12-17 audit, `tests/` held 92 test methods in total. They are spread across `tests/test_studio.py` and `tests/test_scroll.py`. The original entry above is preserved unchanged for history.
+
+## Errata — 2026-12-17 (cleanup bitelet)
+
+The 92-test count above is stale too. At the 2026-12-17 cleanup on base
+`acba0df`, the full suite held 191 test methods (192 with the new
+release-restore traversal test), OK with skipped=4 in the isolated
+runtime. The counts above are preserved unchanged for history.

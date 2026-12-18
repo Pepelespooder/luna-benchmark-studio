@@ -1,4 +1,7 @@
-psutil>=5.9
-pynput>=1.7
-mss>=9.0
-Pillow>=10.0
+# Source of truth: [project] dependencies in pyproject.toml.
+# Keep these bounds in sync with pyproject.toml; see the
+# per-package notes there for the API and version evidence.
+psutil>=5.9,<8
+Pillow>=10.0,<14
+pynput>=1.7,<2
+mss>=9.0,<11

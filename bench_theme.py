@@ -50,6 +50,11 @@ overrides the first inherited layer. With `extends`, every section
 merges over the base theme: absent fields inherit, explicit null
 color/image fields reset to the built-in behavior. Button color
 fields may be null (keep the built-in button colors).
+
+Merged palettes are contrast-checked (WCAG ratios, see
+`CONTRAST_BODY_PAIRS`): a checked pair below 3.0:1 fails validation,
+and body-text pairs below 4.5:1 load with a warning that callers can
+read via `validate_theme_data_with_warnings`.
 """
 import json
 import re
@@ -61,6 +66,9 @@ SUPPORTED_VERSIONS = (1, 2)
 THEMES_DIRNAME = "themes"
 CUSTOM_PREFIX = "custom:"
 MAX_BACKGROUND_LAYERS = 6
+# Bound the work one hand-edited file can cause at startup: theme JSON
+# larger than this is rejected by `read_theme_data` before parsing.
+MAX_THEME_FILE_BYTES = 256 * 1024
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -71,6 +79,21 @@ PALETTE_FIELDS = (
     "alt", "select", "button", "danger", "chart", "action_text",
     "action_hover", "action_solid", "action_pressed", "disabled",
     "success", "warning",
+)
+# WCAG contrast gates for the foreground/background palette pairs that
+# benchdesk renders as text: body pairs must stay readable on every
+# text surface, button pairs pair each button label with its surface.
+# A pair below CONTRAST_ERROR_MINIMUM is unreadable and fails
+# validation; a body pair below CONTRAST_BODY_MINIMUM only warns.
+CONTRAST_ERROR_MINIMUM = 3.0
+CONTRAST_BODY_MINIMUM = 4.5
+CONTRAST_BODY_PAIRS = (
+    ("text", "bg"), ("text", "side"), ("text", "panel"), ("text", "field"),
+    ("text", "alt"), ("muted", "bg"), ("muted", "side"), ("muted", "panel"),
+    ("text", "select"),
+)
+CONTRAST_BUTTON_PAIRS = (
+    ("text", "button"), ("action_text", "action_solid"), ("danger", "button"),
 )
 LAYOUT_FIELDS = (
     "sidebar_width", "sidebar_padding", "logo_size", "hero_height",
@@ -243,6 +266,52 @@ def normalize_hex(value, where):
     if not HEX_RE.match(value):
         raise ValueError(f"{where}: expected a #rrggbb color, got {value!r}")
     return value.lower()
+
+
+def relative_luminance(color):
+    """WCAG 2.x relative luminance of a hex color (0.0 black to 1.0 white)."""
+    value = normalize_hex(color, "color")
+
+    def linear(channel):
+        return channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+
+    red, green, blue = (linear(int(value[i:i + 2], 16) / 255) for i in (1, 3, 5))
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast_ratio(first, second):
+    """WCAG contrast ratio between two hex colors (1.0 same color, 21.0 black/white)."""
+    first_lum, second_lum = relative_luminance(first), relative_luminance(second)
+    lighter, darker = max(first_lum, second_lum), min(first_lum, second_lum)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _contrast_issues(palette):
+    """(errors, warnings) for the checked pairs of a merged palette dict."""
+    errors, warnings = [], []
+    pairs = [(fg, bg, True) for fg, bg in CONTRAST_BODY_PAIRS]
+    pairs += [(fg, bg, False) for fg, bg in CONTRAST_BUTTON_PAIRS]
+    for fg, bg, body in pairs:
+        if fg not in palette or bg not in palette:
+            continue
+        ratio = contrast_ratio(palette[fg], palette[bg])
+        label = f"palette.{fg} on palette.{bg}"
+        if ratio < CONTRAST_ERROR_MINIMUM:
+            errors.append(f"{label}: contrast {ratio:.2f}:1 is below the "
+                          f"{CONTRAST_ERROR_MINIMUM:.1f}:1 minimum")
+        elif body and ratio < CONTRAST_BODY_MINIMUM:
+            warnings.append(f"{label}: contrast {ratio:.2f}:1 is below the "
+                            f"{CONTRAST_BODY_MINIMUM:.1f}:1 target for body text")
+    return errors, warnings
+
+
+def contrast_warnings(palette):
+    """Body-text contrast warnings for a merged palette dict (tuple, maybe empty).
+
+    Only pairs at or above the error minimum appear here; unreadable
+    pairs below it are validation errors (see `validate_theme_data`).
+    """
+    return tuple(_contrast_issues(palette)[1])
 
 
 def slugify(name):
@@ -527,13 +596,16 @@ def _check_metadata(data):
     return description.strip(), author.strip(), extends.strip() if extends else None
 
 
-def validate_theme_data(data, defaults=None):
-    """Validate parsed theme JSON and merge it over `defaults`.
+def validate_theme_data_with_warnings(data, defaults=None):
+    """Validate parsed theme JSON, merge it over `defaults`, report warnings.
 
     `defaults` is a token dict like :func:`lunar_dark_defaults` returns
     (palette/layout required; for `extends`, pass the resolved base
-    theme's tokens); None uses the Lunar Dark copy. Returns a
-    ThemeSpec; raises ValueError with a field-tagged message on problems.
+    theme's tokens); None uses the Lunar Dark copy. Returns
+    (ThemeSpec, warnings) where warnings is a tuple of non-blocking
+    contrast messages (see `contrast_warnings`). Raises ValueError
+    with a field-tagged message on problems, including any checked
+    foreground/background pair below the contrast error minimum.
     """
     if not isinstance(data, dict):
         raise ValueError(f"theme: expected a JSON object, got {data!r}")
@@ -555,7 +627,7 @@ def validate_theme_data(data, defaults=None):
     description, author, extends = _check_metadata(data)
     base = defaults if defaults is not None else lunar_dark_defaults()
     layers = _effective_layers(data, base)
-    return ThemeSpec(
+    spec = ThemeSpec(
         name=name,
         slug=slug,
         palette=_merge_palette(_optional_section(data, "palette"), base["palette"]),
@@ -572,13 +644,48 @@ def validate_theme_data(data, defaults=None):
         layers=layers,
         version=SCHEMA_VERSION,
     )
+    errors, warnings = _contrast_issues(spec.palette)
+    if errors:
+        raise ValueError("theme contrast: " + "; ".join(errors))
+    return spec, tuple(warnings)
+
+
+def validate_theme_data(data, defaults=None):
+    """Validate parsed theme JSON and merge it over `defaults`.
+
+    `defaults` is a token dict like :func:`lunar_dark_defaults` returns
+    (palette/layout required; for `extends`, pass the resolved base
+    theme's tokens); None uses the Lunar Dark copy. Returns a
+    ThemeSpec; raises ValueError with a field-tagged message on problems.
+    Contrast warnings are discarded here; use
+    :func:`validate_theme_data_with_warnings` to receive them.
+    """
+    spec, _warnings = validate_theme_data_with_warnings(data, defaults)
+    return spec
 
 
 def read_theme_data(path):
-    """Parsed JSON object of one theme file (unvalidated)."""
+    """Parsed JSON object of one theme file (unvalidated).
+
+    Rejects files over `MAX_THEME_FILE_BYTES` before reading them, so a
+    huge hand-edited file cannot stall startup.
+    """
     path = Path(path)
+    if path.stat().st_size > MAX_THEME_FILE_BYTES:
+        raise ValueError(
+            f"{path.name}: theme file exceeds the "
+            f"{MAX_THEME_FILE_BYTES}-byte size limit")
+    raw = path.read_bytes()
+    if len(raw) > MAX_THEME_FILE_BYTES:
+        raise ValueError(
+            f"{path.name}: theme file exceeds the "
+            f"{MAX_THEME_FILE_BYTES}-byte size limit")
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path.name}: invalid text encoding ({error})") from error
+    try:
+        data = json.loads(text)
     except json.JSONDecodeError as error:
         raise ValueError(f"{path.name}: invalid JSON ({error})") from error
     if not isinstance(data, dict):
@@ -589,6 +696,11 @@ def read_theme_data(path):
 def load_theme_file(path, defaults=None):
     """Load and validate one theme JSON file. Raises ValueError/OSError."""
     return validate_theme_data(read_theme_data(path), defaults)
+
+
+def load_theme_file_with_warnings(path, defaults=None):
+    """Load one theme file; return (spec, warnings). Raises ValueError/OSError."""
+    return validate_theme_data_with_warnings(read_theme_data(path), defaults)
 
 
 def _background_to_data(background):
@@ -661,20 +773,235 @@ def list_theme_files(data_dir):
     return sorted(p for p in folder.glob("*.json") if p.is_file())
 
 
-def list_custom_themes(data_dir, defaults=None):
-    """Discover valid custom themes under <data_dir>/themes.
+def list_custom_themes_with_warnings(data_dir, defaults=None, builtin_names=()):
+    """Discover valid custom themes, with a reason for every skip.
 
-    Returns [(slug, name, path), ...] sorted by slug. Files that fail
-    to parse or validate are skipped (the studio keeps running).
+    Returns ([(slug, name, path), ...] sorted by slug, warnings) where
+    warnings maps each skipped file name to a tuple of reasons. The
+    first valid file (in sorted file order) wins a slug, a display
+    name, or a built-in-name collision; later collisions are skipped
+    with a recorded reason instead of silently shadowing the winner.
+    `builtin_names` are the built-in picker names a custom display
+    name must not impersonate (compared case-insensitively).
     """
+    builtin_folded = {str(name).casefold() for name in builtin_names}
     found = []
+    warnings = {}
+    seen_slugs = {}
+    seen_names = {}
+
+    def skip(path, reason):
+        warnings.setdefault(path.name, []).append(reason)
+
     for path in list_theme_files(data_dir):
         try:
             spec = load_theme_file(path, defaults)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError) as error:
+            skip(path, f"skipped ({error})")
             continue
+        if spec.slug in seen_slugs:
+            skip(path, f"duplicate slug {spec.slug!r} (kept {seen_slugs[spec.slug].name})")
+            continue
+        if spec.name.casefold() in builtin_folded:
+            skip(path, f"display name {spec.name!r} collides with a built-in theme name")
+            continue
+        if spec.name.casefold() in seen_names:
+            skip(path, f"duplicate display name {spec.name!r} "
+                       f"(kept slug {seen_names[spec.name.casefold()]!r})")
+            continue
+        seen_slugs[spec.slug] = spec
+        seen_names[spec.name.casefold()] = spec.slug
         found.append((spec.slug, spec.name, path))
-    return sorted(found)
+    return sorted(found), {name: tuple(reasons) for name, reasons in warnings.items()}
+
+
+def list_custom_themes(data_dir, defaults=None, builtin_names=()):
+    """Discover valid custom themes under <data_dir>/themes.
+
+    Returns [(slug, name, path), ...] sorted by slug. Files that fail
+    to parse or validate, and later duplicate slug/display-name or
+    built-in-name collisions, are skipped (the studio keeps running);
+    use :func:`list_custom_themes_with_warnings` for the reasons.
+    """
+    found, _warnings = list_custom_themes_with_warnings(data_dir, defaults, builtin_names)
+    return found
+
+
+def validate_slug(slug):
+    """Return `slug` stripped when it is a valid theme slug."""
+    if isinstance(slug, str):
+        slug = slug.strip()
+    if not isinstance(slug, str) or not SLUG_RE.match(slug):
+        raise ValueError(f"slug: expected lowercase letters, digits and '-', got {slug!r}")
+    return slug
+
+
+def suggest_slug(name):
+    """Slug derived from a display name (the Settings create form)."""
+    if not isinstance(name, str):
+        raise ValueError(f"name: expected a theme name string, got {name!r}")
+    slug = slugify(name)
+    if not slug:
+        raise ValueError(f"name: cannot derive a slug from {name!r}")
+    return slug
+
+
+def theme_file_path(data_dir, slug):
+    """Path of the JSON file for `slug` under <data_dir>/themes."""
+    return themes_dir(data_dir) / f"{validate_slug(slug)}.json"
+
+
+def _theme_file_for_slug(data_dir, slug):
+    """First file (sorted order) carrying `slug` inside it, or None.
+
+    Discovery keeps the first valid file for a slug, so slug-based
+    create/delete/edit must target that same file: matching is by the
+    slug inside each file, never by file name alone.
+    """
+    for path in list_theme_files(data_dir):
+        try:
+            probe = validate_theme_data(read_theme_data(path))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if probe.slug == slug:
+            return path
+    return None
+
+
+def create_custom_theme(data_dir, name, slug=None, extends=None, defaults=None,
+                        builtin_names=()):
+    """Write a new custom theme file; return (spec, path).
+
+    `slug` blank or None derives from `name`. `extends` names the base
+    theme (a built-in name or `custom:<slug>`); `defaults` supplies
+    its tokens for validation, as in :func:`validate_theme_data`.
+    An existing file for the slug is never overwritten, and a display
+    name already used by another custom theme (or colliding with a
+    `builtin_names` entry) is rejected.
+    """
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 60:
+        raise ValueError(f"name: expected a non-empty name up to 60 chars, got {name!r}")
+    name = name.strip()
+    if slug is None or (isinstance(slug, str) and not slug.strip()):
+        slug = suggest_slug(name)
+    else:
+        slug = validate_slug(slug)
+    if extends is not None:
+        if not isinstance(extends, str) or not extends.strip() or len(extends) > 60:
+            raise ValueError(f"extends: expected a theme name or slug up to 60 chars, got {extends!r}")
+        extends = extends.strip()
+    if name.casefold() in {str(builtin).casefold() for builtin in builtin_names}:
+        raise ValueError(f"name: {name!r} collides with a built-in theme name")
+    path = theme_file_path(data_dir, slug)
+    if path.is_file() or _theme_file_for_slug(data_dir, slug) is not None:
+        raise ValueError(f"slug: a custom theme file already exists for {slug!r}")
+    for existing in list_theme_files(data_dir):
+        try:
+            probe = validate_theme_data(read_theme_data(existing))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if probe.name.casefold() == name.casefold():
+            raise ValueError(
+                f"name: a custom theme named {name!r} already exists "
+                f"(slug {probe.slug!r})")
+    data = {"version": SCHEMA_VERSION, "name": name, "slug": slug}
+    if extends is not None:
+        data["extends"] = extends
+    spec = validate_theme_data(data, defaults)
+    save_theme_file(path, spec)
+    return spec, path
+
+
+def delete_custom_theme(data_dir, slug):
+    """Remove the custom theme file for `slug`; return its path.
+
+    Only files inside <data_dir>/themes are removed, so built-in
+    themes (which have no file) can never be deleted this way.
+    """
+    slug = validate_slug(slug)
+    path = _theme_file_for_slug(data_dir, slug)
+    if path is None:
+        raise FileNotFoundError(
+            f"custom theme {slug!r} has no file under {themes_dir(data_dir)}")
+    path.unlink()
+    return path
+
+
+def parse_background_form(image, x, y, anchor, mode, opacity):
+    """Parse the Settings overlay fields into a background update dict.
+
+    Accepts the strings a text entry holds (or ready numbers). An
+    empty image becomes None, resetting any inherited image.
+    """
+    if image is not None and not isinstance(image, str):
+        raise ValueError(f"background.image: expected a path string, got {image!r}")
+    image = image.strip() if isinstance(image, str) else None
+    if image is not None and len(image) > 500:
+        raise ValueError(f"background.image: expected a path string, got {image!r}")
+
+    def as_int(value, where):
+        if isinstance(value, str):
+            try:
+                value = int(value.strip(), 10)
+            except ValueError:
+                raise ValueError(f"{where}: expected an integer, got {value!r}") from None
+        return _check_int(value, where, -10000, 10000)
+
+    if anchor not in ANCHORS:
+        raise ValueError(f"background.anchor: expected one of {ANCHORS}, got {anchor!r}")
+    if mode not in BACKGROUND_MODES:
+        raise ValueError(f"background.mode: expected one of {BACKGROUND_MODES}, got {mode!r}")
+    if isinstance(opacity, str):
+        try:
+            opacity = float(opacity.strip())
+        except ValueError:
+            raise ValueError(f"background.opacity: expected a number, got {opacity!r}") from None
+    return {
+        "image": image or None,
+        "x": as_int(x, "background.x"),
+        "y": as_int(y, "background.y"),
+        "anchor": anchor,
+        "mode": mode,
+        "opacity": float(_check_number(opacity, "background.opacity", 0.0, 1.0)),
+    }
+
+
+def update_custom_theme_background(data_dir, slug, updates, defaults=None):
+    """Merge background `updates` into one theme file; return (spec, path).
+
+    Only the first background layer (or the lone `background`) changes;
+    every other section and any `extends` link stay as hand-edited.
+    The merged file is validated before anything is written, and
+    setting an image drops that layer's gradient.
+    """
+    if not isinstance(updates, dict):
+        raise ValueError(f"background: expected an update object, got {updates!r}")
+    slug = validate_slug(slug)
+    path = _theme_file_for_slug(data_dir, slug)
+    if path is None:
+        raise FileNotFoundError(f"custom theme {slug!r} has no file under {themes_dir(data_dir)}")
+    raw = read_theme_data(path)
+    layers = raw.get("background_layers")
+    if isinstance(layers, list) and layers:
+        target = layers[0]
+        if not isinstance(target, dict):
+            raise ValueError(f"background_layers[0]: expected an object, got {target!r}")
+    else:
+        # An empty layer list (written for layer-less themes) would
+        # shadow the lone background being edited; drop it.
+        if layers == []:
+            raw.pop("background_layers", None)
+        target = raw.get("background")
+        if target is None:
+            target = raw["background"] = {}
+        elif not isinstance(target, dict):
+            raise ValueError(f"background: expected an object, got {target!r}")
+    target.update(updates)
+    if updates.get("image"):
+        target.pop("gradient", None)
+    spec = validate_theme_data(raw, defaults)
+    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    return spec, path
 
 
 def resolve_background_image(image, data_dir):

@@ -155,6 +155,8 @@ THEMES = {
 # that never call it, where custom: values fall back like unknown names.
 CUSTOM_THEMES = {}
 CUSTOM_NAMES = {}
+# slug -> tuple of non-blocking contrast warnings for that theme.
+CUSTOM_THEME_WARNINGS = {}
 
 
 def custom_slug(value):
@@ -183,26 +185,81 @@ def resolve_theme(value):
     return CUSTOM_THEMES[slug] if slug else THEMES[choice]
 
 
+def custom_picker_label(slug):
+    """Picker label for one custom slug.
+
+    Discovery rejects duplicate and built-in-impersonating display
+    names, so labels are normally the plain display name. Any residual
+    collision (for example a hand-populated registry) gets a slug
+    suffix, so picking a label can never silently select the wrong
+    custom theme.
+    """
+    name = CUSTOM_NAMES.get(slug, slug)
+    folded = name.casefold()
+    if folded in {builtin.casefold() for builtin in THEMES}:
+        return f"{name} ({slug})"
+    if sum(1 for other in CUSTOM_NAMES.values() if other.casefold() == folded) > 1:
+        return f"{name} ({slug})"
+    return name
+
+
+def custom_slug_for_label(display):
+    """Exact custom slug for a picker/Settings label, or None."""
+    if not isinstance(display, str):
+        return None
+    for slug in sorted(CUSTOM_THEMES):
+        if custom_picker_label(slug) == display:
+            return slug
+    return None
+
+
 def theme_display(value):
     """Picker label for a stored theme value."""
     choice = theme_name(value)
     slug = custom_slug(choice)
-    return CUSTOM_NAMES[slug] if slug else choice
+    return custom_picker_label(slug) if slug else choice
 
 
 def theme_stored(display):
     """Stored value for a picker display label."""
     if isinstance(display, str):
+        slug = custom_slug_for_label(display)
+        if slug:
+            return bench_theme.CUSTOM_PREFIX + slug
         if display in THEMES:
             return display
-        for slug, name in CUSTOM_NAMES.items():
-            if name == display:
+        for slug in sorted(CUSTOM_THEMES):
+            if CUSTOM_NAMES.get(slug) == display:
                 return bench_theme.CUSTOM_PREFIX + slug
     return theme_name(display)
 
 
 def theme_picker_values():
-    return list(THEMES) + [CUSTOM_NAMES[slug] for slug in sorted(CUSTOM_THEMES)]
+    return list(THEMES) + [custom_picker_label(slug) for slug in sorted(CUSTOM_THEMES)]
+
+
+def custom_theme_warnings(slug):
+    """Contrast warnings recorded for one custom theme slug (() when none)."""
+    return CUSTOM_THEME_WARNINGS.get(slug, ())
+
+
+def gate_strip_tag(value):
+    """Text tag for one FairBench integrity-strip verdict.
+
+    The kit's overall verdicts are PASS, HOLD and REJECT (audit_gates.ps1);
+    its per-gate statuses are PASS, FAIL and HOLD. REJECT must not fall
+    through to the plain value style.
+    """
+    text = str(value)
+    if text in ("PASS", "true"):
+        return "pass"
+    if text in ("FAIL", "false"):
+        return "fail"
+    if text == "REJECT":
+        return "reject"
+    if text == "HOLD":
+        return "hold"
+    return "value"
 
 
 def builtin_defaults(name=DEFAULT_THEME):
@@ -245,51 +302,193 @@ def _spec_defaults(spec):
                                        "scrollbars", "logo")}
 
 
-def _resolve_base(extends, raws, seen):
-    """Base token dicts for an `extends` value (built-in name or slug)."""
-    if not extends:
-        return builtin_defaults()
-    if extends in THEMES:
-        return builtin_defaults(extends)
-    slug = extends[len(bench_theme.CUSTOM_PREFIX):] if extends.startswith(bench_theme.CUSTOM_PREFIX) else extends
-    if slug in seen:
-        raise ValueError(f"extends: cyclic theme inheritance involving {slug!r}")
-    raw = raws.get(slug)
-    if raw is None:
-        return builtin_defaults()
-    spec = bench_theme.validate_theme_data(
-        raw, _resolve_base(raw.get("extends"), raws, seen | {slug}))
-    return _spec_defaults(spec)
+# Maximum `extends` hops from a custom theme to its built-in (or
+# orphan-fallback) base. Deeper chains are skipped with a warning, so
+# a long hand-built chain can never stall or crash startup.
+MAX_EXTENDS_DEPTH = 10
+
+
+def _extends_parent_slug(extends):
+    """Custom slug an `extends` value points at, or None for a built-in."""
+    if extends.startswith(bench_theme.CUSTOM_PREFIX):
+        return extends[len(bench_theme.CUSTOM_PREFIX):]
+    return None if extends in THEMES else extends
+
+
+def _resolve_custom_spec(slug, raws, memo, failed):
+    """Resolve one slug and its ancestors iteratively (no recursion).
+
+    `memo` maps slug -> (spec, warnings, depth) for resolved themes,
+    where depth is the number of `extends` hops to the base; `failed`
+    maps slug -> reason for themes that can never resolve. Each theme
+    is validated once against its parent's memoized defaults, so a
+    whole directory resolves in linear folds instead of revalidating
+    every chain per theme. Raises ValueError on cycles, chains deeper
+    than `MAX_EXTENDS_DEPTH`, or invalid themes. An `extends` naming
+    a missing custom slug falls back to Lunar Dark, as before.
+    """
+    chain = []
+    seen = set()
+    current = slug
+    base = None
+    base_depth = 0
+    while True:
+        if current in memo:
+            parent_spec, _warnings, base_depth = memo[current]
+            base = _spec_defaults(parent_spec)
+            break
+        if current in failed:
+            raise ValueError(failed[current])
+        if current in seen:
+            raise ValueError(f"extends: cyclic theme inheritance involving {current!r}")
+        if current not in raws:
+            base = builtin_defaults()
+            base_depth = 0
+            break
+        seen.add(current)
+        chain.append(current)
+        extends = raws[current].get("extends")
+        if not extends:
+            base = builtin_defaults()
+            base_depth = 0
+            break
+        parent = _extends_parent_slug(extends) if isinstance(extends, str) else None
+        if parent is None or parent not in raws:
+            # Built-in base, or an orphan `extends` (Lunar Dark fallback).
+            base = builtin_defaults(extends) if parent is None else builtin_defaults()
+            base_depth = 0
+            break
+        current = parent
+    try:
+        depth = base_depth
+        for index, member in enumerate(reversed(chain)):
+            extends = raws[member].get("extends")
+            if not extends:
+                member_depth = 0
+            elif index == 0:
+                member_depth = base_depth + 1
+            else:
+                member_depth = depth + 1
+            if member_depth > MAX_EXTENDS_DEPTH:
+                raise ValueError(
+                    f"extends: theme inheritance deeper than "
+                    f"{MAX_EXTENDS_DEPTH} levels involving {member!r}")
+            spec, warnings = bench_theme.validate_theme_data_with_warnings(
+                raws[member], base)
+            memo[member] = (spec, warnings, member_depth)
+            depth = member_depth
+            base = _spec_defaults(spec)
+    except (ValueError, RecursionError) as error:
+        for member in chain:
+            failed.setdefault(member, str(error))
+        raise
+    return memo[slug]
 
 
 def discover_custom_themes(data_dir=None):
     """Load <data dir>/themes/*.json into the custom-theme registries.
 
-    Themes may `extends` a built-in or another custom theme; invalid
-    files and inheritance cycles are skipped silently. Returns the
-    slug -> Theme map.
+    Themes may `extends` a built-in or another custom theme. The
+    first valid file (sorted order) wins a slug or a display name;
+    later duplicate slugs/names, built-in-name impostors, invalid
+    files, inheritance cycles, and over-deep chains are skipped.
+    Skip reasons for slug collisions and resolution failures are
+    recorded in `CUSTOM_THEME_WARNINGS` under the theme's slug.
+    Returns the slug -> Theme map.
     """
     root = core.DATA if data_dir is None else Path(data_dir)
     CUSTOM_THEMES.clear()
     CUSTOM_NAMES.clear()
+    CUSTOM_THEME_WARNINGS.clear()
+    builtin_folded = {name.casefold() for name in THEMES}
+
+    def record(slug, reason):
+        existing = CUSTOM_THEME_WARNINGS.get(slug, ())
+        if reason not in existing:
+            CUSTOM_THEME_WARNINGS[slug] = existing + (reason,)
+
     raws = {}
+    seen_names = {}
     for path in bench_theme.list_theme_files(root):
         try:
             data = bench_theme.read_theme_data(path)
             probe = bench_theme.validate_theme_data(data, builtin_defaults())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
-        raws.setdefault(probe.slug, data)
+        slug = probe.slug
+        if slug in raws:
+            record(slug, f"duplicate slug {slug!r}: skipped {path.name} "
+                         "(kept the first file for this slug)")
+            continue
+        if probe.name.casefold() in builtin_folded:
+            record(slug, f"display name {probe.name!r} collides with a "
+                         f"built-in theme name: skipped {path.name}")
+            continue
+        if probe.name.casefold() in seen_names:
+            record(slug, f"duplicate display name {probe.name!r} "
+                         f"(kept slug {seen_names[probe.name.casefold()]!r}): "
+                         f"skipped {path.name}")
+            continue
+        raws[slug] = data
+        seen_names[probe.name.casefold()] = slug
+    memo = {}
+    failed = {}
     for slug in sorted(raws):
-        data = raws[slug]
         try:
-            spec = bench_theme.validate_theme_data(
-                data, _resolve_base(data.get("extends"), raws, {slug}))
-        except (OSError, ValueError):
+            spec, warnings, _depth = _resolve_custom_spec(slug, raws, memo, failed)
+        except (OSError, ValueError, RecursionError) as error:
+            record(slug, f"skipped ({error})")
             continue
         CUSTOM_THEMES[slug] = theme_from_spec(spec)
         CUSTOM_NAMES[slug] = spec.name
+        recorded = CUSTOM_THEME_WARNINGS.get(slug, ())
+        CUSTOM_THEME_WARNINGS[slug] = recorded + tuple(
+            warning for warning in warnings if warning not in recorded)
     return CUSTOM_THEMES
+
+
+def create_custom_theme(data_dir, display_name, slug_text, base_name):
+    """Create a custom theme from a built-in base and register it.
+
+    `slug_text` blank derives the slug from `display_name`. Returns
+    (slug, path). The picker registries are rescanned, so the new
+    ``custom:<slug>`` value resolves right away.
+    """
+    if base_name is None or base_name == "":
+        base = DEFAULT_THEME
+    elif isinstance(base_name, str) and base_name in THEMES:
+        base = base_name
+    else:
+        raise ValueError(f"base theme: unknown built-in theme {base_name!r}")
+    spec, path = bench_theme.create_custom_theme(
+        data_dir, display_name, slug_text, extends=base,
+        defaults=builtin_defaults(base), builtin_names=list(THEMES))
+    discover_custom_themes(data_dir)
+    return spec.slug, path
+
+
+def delete_custom_theme(data_dir, slug):
+    """Delete one custom theme file and rescan the picker registries."""
+    path = bench_theme.delete_custom_theme(data_dir, slug)
+    discover_custom_themes(data_dir)
+    return path
+
+
+def reload_custom_themes(data_dir):
+    """Rescan <data_dir>/themes after manual file edits."""
+    return discover_custom_themes(data_dir)
+
+
+def save_custom_theme_background(data_dir, slug, image, x, y, anchor, mode, opacity):
+    """Save overlay coordinate fields for one custom theme and rescan.
+
+    Field strings are parsed and validated by bench_theme before the
+    file is touched; returns (spec, path) for the saved file.
+    """
+    updates = bench_theme.parse_background_form(image, x, y, anchor, mode, opacity)
+    spec, path = bench_theme.update_custom_theme_background(data_dir, slug, updates)
+    discover_custom_themes(data_dir)
+    return spec, path
 
 
 MAX_QUEUE_BATCH = 64
@@ -543,6 +742,48 @@ class NebulaSurfaces:
 
 # Cap overlay working size so a huge wallpaper cannot stall a theme switch.
 MAX_OVERLAY_SIZE = (1920, 1200)
+# Reject theme images before decoding them: a file over this many
+# bytes, or one still wider than the working-pixel budget after
+# Pillow's draft-mode downscale, falls back silently (no overlay, or
+# the built-in logo) instead of stalling the UI thread decoding it.
+MAX_THEME_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_PIXELS = MAX_OVERLAY_SIZE[0] * MAX_OVERLAY_SIZE[1]
+
+# Pillow raises DecompressionBombError (not an OSError) for absurd
+# headers; treat it like any other unreadable image.
+_IMAGE_ERRORS = (OSError, ValueError, RecursionError, MemoryError)
+if PilImage is not None and hasattr(PilImage, "DecompressionBombError"):
+    _IMAGE_ERRORS = _IMAGE_ERRORS + (PilImage.DecompressionBombError,)
+
+
+def _load_capped_image(image_path, draft_size):
+    """RGBA image decoded within the theme-image caps, or None.
+
+    The file size is checked with `stat` and the pixel count right
+    after opening (and drafting, which shrinks format-supported
+    decodes such as JPEG before any full decode), so oversize or
+    truncated images never reach `convert`. Returns None when Pillow
+    is unavailable or the image is missing, oversize, or invalid.
+    """
+    if PilImage is None or image_path is None:
+        return None
+    try:
+        if Path(image_path).stat().st_size > MAX_THEME_IMAGE_BYTES:
+            return None
+    except (OSError, ValueError):
+        return None
+    try:
+        with PilImage.open(image_path) as opened:
+            try:
+                opened.draft("RGB", draft_size)
+            except _IMAGE_ERRORS:
+                pass
+            width, height = opened.size
+            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+                return None
+            return opened.convert("RGBA")
+    except _IMAGE_ERRORS:
+        return None
 
 
 def _hex_rgb(color):
@@ -582,10 +823,8 @@ def _render_layer_onto(canvas, background, image_path):
     else:
         if image_path is None:
             return False
-        try:
-            with PilImage.open(image_path) as opened:
-                image = opened.convert("RGBA")
-        except (OSError, ValueError):
+        image = _load_capped_image(image_path, MAX_OVERLAY_SIZE)
+        if image is None:
             return False
         image.thumbnail(MAX_OVERLAY_SIZE)
         rotation = {90: PilImage.Transpose.ROTATE_270, 180: PilImage.Transpose.ROTATE_180,
@@ -908,6 +1147,14 @@ class Studio(tk.Tk):
         self.active_queue_item_id = ""
         self.fairbench_run = None
         self._fairbench_pending = None
+        self.run_tailer = None
+        self.run_started_at = None
+        self._run_progress_base = ""
+        self._run_slug = ""
+        self._run_log_path = None
+        self._launch_project_index = None
+        self._run_started_wall = 0.0
+        self._run_progress_tick = 0.0
         self._integrity_pending = None
         self._sha_continue_decision = None
         self.last_failed_run = ""
@@ -1184,9 +1431,10 @@ class Studio(tk.Tk):
         return "break"
 
     def load_library(self):
-        saved = core.read_json(core.DATA / "projects.json")
-        if not isinstance(saved, dict):
-            saved = None
+        # read_saved_state quarantines a corrupt/non-dict save to a .bak
+        # copy and normalizes a valid one, so a bad projects.json can no
+        # longer brick startup; None falls through to a fresh state below.
+        saved = core.read_saved_state(core.DATA / "projects.json")
         discover_custom_themes(core.DATA)
         self.theme_choice = theme_name((saved or {}).get("theme"))
         self.theme = resolve_theme(self.theme_choice)
@@ -1263,8 +1511,11 @@ class Studio(tk.Tk):
         return canvas
 
     def moving_allowed(self):
-        return (self.animate_launcher and self.wm_state() == "normal" and self.winfo_viewable()
-                and not (self.job and self.job[1] in {"Benchmark", "Custom benchmark"}))
+        # The job meter is an indeterminate busy loop, not a percent claim, and
+        # the status line carries the real elapsed time and phase, so launcher
+        # motion stays truthful while a benchmark runs (as it already did for
+        # FairBench and build jobs).
+        return self.animate_launcher and self.wm_state() == "normal" and self.winfo_viewable()
 
     def window_visibility(self, event):
         if event.widget == self:
@@ -1374,10 +1625,8 @@ class Studio(tk.Tk):
             return None
         path = bench_theme.resolve_background_image(tokens.image, core.DATA)
         size = self.theme.layout.logo_size
-        try:
-            with PilImage.open(path) as opened:
-                image = opened.convert("RGBA")
-        except (OSError, ValueError):
+        image = _load_capped_image(path, (size, size))
+        if image is None:
             return None
         image.thumbnail((size, size))
         if tokens.opacity < 1:
@@ -1567,11 +1816,11 @@ class Studio(tk.Tk):
         except (AttributeError, KeyError, TypeError, tk.TclError, ValueError):
             pass
 
-    def switch_theme(self):
+    def switch_theme(self, force=False):
         previous = self.state.get("theme")
         previous_theme = self.theme
         choice = theme_stored(self.theme_picker.get())
-        if choice == getattr(self, "theme_choice", theme_name(previous)):
+        if choice == getattr(self, "theme_choice", theme_name(previous)) and not force:
             return
         editor_view, build_view, result_view = self._theme_view_capture()
         self.state["theme"] = choice
@@ -1631,6 +1880,268 @@ class Studio(tk.Tk):
         else:
             self.theme_picker.focus_set()
 
+    def _active_custom_slug(self):
+        state = getattr(self, "state", None) or {}
+        return custom_slug(theme_name(state.get("theme")))
+
+    def _refresh_theme_picker(self):
+        """Rebuild sidebar picker values; a deleted active custom falls back."""
+        picker = getattr(self, "theme_picker", None)
+        if picker is None:
+            return
+        state = getattr(self, "state", None) or {}
+        try:
+            picker.configure(values=theme_picker_values())
+            picker.set(theme_display(state.get("theme")))
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _selected_custom_slug(self):
+        choice = getattr(self, "_custom_theme_choice", None)
+        if choice is None:
+            return None
+        try:
+            display = choice.get()
+        except (AttributeError, tk.TclError):
+            return None
+        slug = custom_slug_for_label(display)
+        if slug:
+            return slug
+        return custom_slug(theme_stored(display))
+
+    def _load_overlay_fields(self, slug):
+        """Show the resolved background tokens of one custom theme."""
+        names = ("_overlay_image", "_overlay_x", "_overlay_y",
+                 "_overlay_anchor", "_overlay_mode", "_overlay_opacity")
+        variables = {name: getattr(self, name, None) for name in names}
+        if any(variable is None for variable in variables.values()):
+            return
+        theme = CUSTOM_THEMES.get(slug) if slug else None
+        background = theme.background if theme else bench_theme.BackgroundTokens()
+        values = {
+            "_overlay_image": background.image or "",
+            "_overlay_x": str(background.x),
+            "_overlay_y": str(background.y),
+            "_overlay_anchor": background.anchor,
+            "_overlay_mode": background.mode,
+            "_overlay_opacity": str(background.opacity),
+        }
+        for name, variable in variables.items():
+            try:
+                variable.set(values[name])
+            except (AttributeError, tk.TclError):
+                pass
+
+    def _refresh_custom_theme_controls(self, select_slug=None):
+        """Refresh the Settings custom-theme selector and overlay fields."""
+        combo = getattr(self, "_custom_theme_combo", None)
+        displays = [custom_picker_label(slug) for slug in sorted(CUSTOM_THEMES)]
+        slug = select_slug
+        if slug is not None and slug not in CUSTOM_THEMES:
+            slug = None
+        if slug is None:
+            slug = self._selected_custom_slug()
+        if slug is None:
+            slug = self._active_custom_slug() or (sorted(CUSTOM_THEMES)[0] if CUSTOM_THEMES else None)
+        if combo is not None:
+            try:
+                combo.configure(values=displays)
+            except (AttributeError, tk.TclError):
+                pass
+        choice = getattr(self, "_custom_theme_choice", None)
+        if choice is not None:
+            try:
+                choice.set(custom_picker_label(slug) if slug else "")
+            except (AttributeError, tk.TclError):
+                pass
+        for widget, enabled in getattr(self, "_overlay_widgets", []) or []:
+            try:
+                widget.configure(state=enabled if slug else "disabled")
+            except (AttributeError, tk.TclError):
+                pass
+        self._load_overlay_fields(slug)
+        self._update_custom_theme_warnings(slug)
+
+    def _update_custom_theme_warnings(self, slug):
+        """Show the selected custom theme's contrast warnings, if any."""
+        variable = getattr(self, "_custom_theme_warning_text", None)
+        if variable is None:
+            return
+        warnings = custom_theme_warnings(slug) if slug else ()
+        text = "Contrast warnings: " + "; ".join(warnings) if warnings else ""
+        try:
+            variable.set(text)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _create_theme_from_settings(self):
+        slug, _path = create_custom_theme(
+            core.DATA, self._new_theme_name.get(), self._new_theme_slug.get(),
+            self._new_theme_base.get())
+        self._refresh_theme_picker()
+        self.theme_picker.set(theme_display(bench_theme.CUSTOM_PREFIX + slug))
+        self.switch_theme()
+        self.status.set(f"Created custom theme {CUSTOM_NAMES.get(slug, slug)}")
+
+    def _delete_selected_custom_theme(self):
+        slug = self._selected_custom_slug()
+        if not slug:
+            raise ValueError("Select a custom theme to delete.")
+        display = CUSTOM_NAMES.get(slug, slug)
+        if not messagebox.askyesno(
+                "Delete custom theme",
+                f"Delete custom theme {display!r}? Its file in the themes folder "
+                "will be removed. This cannot be undone.",
+                parent=self):
+            return
+        was_active = self._active_custom_slug() == slug
+        delete_custom_theme(core.DATA, slug)
+        self._refresh_theme_picker()
+        if was_active:
+            # The picker already shows the Lunar Dark fallback.
+            self.switch_theme()
+        else:
+            self._refresh_custom_theme_controls()
+        self.status.set(f"Deleted custom theme {display}")
+
+    def _reload_themes_from_settings(self):
+        was_custom = self._active_custom_slug()
+        reload_custom_themes(core.DATA)
+        self._refresh_theme_picker()
+        if was_custom is not None and self._active_custom_slug() is None:
+            self.switch_theme()
+        elif self._active_custom_slug() is not None:
+            self.theme_picker.set(theme_display(self.state.get("theme")))
+            self.switch_theme(force=True)
+        else:
+            self._refresh_custom_theme_controls()
+        self.status.set(f"Reloaded custom themes ({len(CUSTOM_THEMES)})")
+
+    def _save_theme_overlay_from_settings(self):
+        slug = self._selected_custom_slug()
+        if not slug:
+            raise ValueError("Select a custom theme to edit.")
+        save_custom_theme_background(
+            core.DATA, slug, self._overlay_image.get(), self._overlay_x.get(),
+            self._overlay_y.get(), self._overlay_anchor.get(),
+            self._overlay_mode.get(), self._overlay_opacity.get())
+        self._refresh_theme_picker()
+        display = CUSTOM_NAMES.get(slug, slug)
+        if self._active_custom_slug() == slug:
+            self.theme_picker.set(theme_display(self.state.get("theme")))
+            self.switch_theme(force=True)
+        else:
+            self._load_overlay_fields(slug)
+        self.status.set(f"Saved background overlay for {display}")
+
+    def _custom_themes_card(self):
+        """Settings card: create, delete, reload, and overlay editing."""
+        card = self.card(self.body, "Custom themes", engraved=not self.macabre)
+        card.pack(fill="x", pady=(0, 10))
+        active = theme_name((getattr(self, "state", None) or {}).get("theme"))
+        self._new_theme_name = tk.StringVar(self, value="")
+        self._new_theme_slug = tk.StringVar(self, value="")
+        self._new_theme_base = tk.StringVar(self, value=active if active in THEMES else DEFAULT_THEME)
+        self._custom_theme_choice = tk.StringVar(self, value="")
+        self._custom_theme_warning_text = tk.StringVar(self, value="")
+        self._overlay_image = tk.StringVar(self, value="")
+        self._overlay_x = tk.StringVar(self, value="0")
+        self._overlay_y = tk.StringVar(self, value="0")
+        self._overlay_anchor = tk.StringVar(self, value="center")
+        self._overlay_mode = tk.StringVar(self, value="stretch")
+        self._overlay_opacity = tk.StringVar(self, value="1.0")
+        self._slug_suggested = ""
+        self._overlay_widgets = []
+
+        def suggest_slug(*_args):
+            try:
+                suggested = bench_theme.suggest_slug(self._new_theme_name.get())
+            except ValueError:
+                suggested = ""
+            if self._new_theme_slug.get() in ("", self._slug_suggested):
+                self._new_theme_slug.set(suggested)
+                self._slug_suggested = suggested
+
+        self._new_theme_name.trace_add("write", suggest_slug)
+
+        def entry_row(label_text, variable, *, picker=None):
+            row = tk.Frame(card, bg=self.palette.panel)
+            row.pack(fill="x", pady=2)
+            caption = self.label(row, label_text, 10, self.palette.muted)
+            caption.configure(width=18)
+            caption.pack(side="left", padx=(0, 8))
+            widget = ttk.Entry(row, textvariable=variable)
+            if picker:
+                browse = self.button(row, "Browse", lambda: self.pick(variable, picker))
+                browse.pack(side="right", padx=(7, 0))
+                self._overlay_widgets.append((browse, "normal"))
+            widget.pack(side="left", fill="x", expand=True)
+            return widget
+
+        def combo_row(label_text, variable, values, *, overlay=False):
+            row = tk.Frame(card, bg=self.palette.panel)
+            row.pack(fill="x", pady=2)
+            caption = self.label(row, label_text, 10, self.palette.muted)
+            caption.configure(width=18)
+            caption.pack(side="left", padx=(0, 8))
+            widget = ttk.Combobox(row, textvariable=variable, values=list(values),
+                                  state="readonly")
+            widget.pack(side="left", fill="x", expand=True)
+            if overlay:
+                self._overlay_widgets.append((widget, "readonly"))
+            return widget
+
+        self.label(card, "Create a theme from a built-in base. Leave the slug "
+                         "blank to derive it from the name.", 9,
+                   self.palette.muted).pack(anchor="w", pady=(0, 4))
+        entry_row("New theme name", self._new_theme_name)
+        entry_row("Slug", self._new_theme_slug)
+        combo_row("Base theme", self._new_theme_base, list(THEMES))
+        create_row = tk.Frame(card, bg=self.palette.panel)
+        create_row.pack(fill="x", pady=(4, 2))
+        self.button(create_row, "Create theme", self._create_theme_from_settings,
+                    True).pack(side="left")
+        self.button(create_row, "Reload themes",
+                    self._reload_themes_from_settings).pack(side="left", padx=7)
+        self.separator(card).pack(fill="x", pady=7)
+        self.label(card, "Edit or delete a custom theme. Background image paths "
+                         "are absolute, or relative to the themes folder.",
+                   9, self.palette.muted).pack(anchor="w", pady=(0, 4))
+        self._custom_theme_combo = combo_row(
+            "Custom theme", self._custom_theme_choice,
+            [custom_picker_label(slug) for slug in sorted(CUSTOM_THEMES)])
+        self._custom_theme_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _: self.safely(self._refresh_custom_theme_controls))
+        self._overlay_widgets.append((self._custom_theme_combo, "readonly"))
+        tk.Label(card, textvariable=self._custom_theme_warning_text,
+                 bg=self.palette.panel, fg=self.palette.warning,
+                 font=self.font(9), anchor="w", justify="left",
+                 wraplength=620).pack(fill="x", pady=(2, 0))
+        self._overlay_widgets.append((entry_row("Background image", self._overlay_image,
+                                                 picker="image"), "normal"))
+        self._overlay_widgets.append((entry_row("X", self._overlay_x), "normal"))
+        self._overlay_widgets.append((entry_row("Y", self._overlay_y), "normal"))
+        combo_row("Anchor", self._overlay_anchor, bench_theme.ANCHORS, overlay=True)
+        combo_row("Mode", self._overlay_mode, bench_theme.BACKGROUND_MODES, overlay=True)
+        self._overlay_widgets.append((entry_row("Opacity", self._overlay_opacity), "normal"))
+        overlay_row = tk.Frame(card, bg=self.palette.panel)
+        overlay_row.pack(fill="x", pady=(4, 0))
+        self._save_overlay_button = self.button(
+            overlay_row, "Save overlay", self._save_theme_overlay_from_settings,
+            True)
+        self._save_overlay_button.pack(side="left")
+        self._overlay_widgets.append((self._save_overlay_button, "normal"))
+        self._delete_theme_button = self.button(
+            overlay_row, "Delete theme", self._delete_selected_custom_theme,
+            danger=True)
+        self._delete_theme_button.pack(side="left", padx=7)
+        self._overlay_widgets.append((self._delete_theme_button, "normal"))
+        self._refresh_custom_theme_controls(
+            select_slug=self._active_custom_slug()
+            or (sorted(CUSTOM_THEMES)[0] if CUSTOM_THEMES else None))
+        return card
+
     def update_projects(self):
         projects = self.state["projects"]
         state = "normal" if projects else "disabled"
@@ -1643,6 +2154,7 @@ class Studio(tk.Tk):
         else:
             self.project_picker.set("No project kits")
             self.test_kit_picker.set("—")
+        self._sync_picker_guards()
 
     def remove_project(self):
         self.available()
@@ -1679,10 +2191,8 @@ class Studio(tk.Tk):
         if self.page == "Workspace":
             self.show("Workspace")
 
-    def switch_project(self, _event):
-        self.safely(self.activate_selection)
-
     def activate_selection(self):
+        self.available()
         self.save()
         self.state["active"] = self.project_picker.current()
         self.fields.clear()
@@ -1947,7 +2457,12 @@ class Studio(tk.Tk):
         return canvas, content
 
     def pick(self, variable, picker):
-        if picker == "folder":
+        if picker == "image":
+            value = filedialog.askopenfilename(
+                parent=self,
+                filetypes=[("Image files", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+                           ("All files", "*")])
+        elif picker == "folder":
             value = filedialog.askdirectory(parent=self, mustexist=False)
         else:
             filetypes = [("Windows executable", "*.exe")] if core.WINDOWS else [("All files", "*")]
@@ -3113,7 +3628,7 @@ class Studio(tk.Tk):
             self.build_title_labels = {}
 
     def _fetch_latest_refs(self, shown):
-        if self.test_patch:
+        if self.test_patch or self.__dict__.get("job"):
             return
         self._ensure_latest_state()
         jobs = []
@@ -3257,6 +3772,8 @@ class Studio(tk.Tk):
                                         state="disabled" if self.job else "normal", flag=result)
 
     def scan_updates(self, force=False, quiet=False):
+        if self.__dict__.get("job"):
+            return
         if self.update_scan:
             if force and not quiet:
                 self.status.set("Already checking for updates")
@@ -3649,6 +4166,7 @@ class Studio(tk.Tk):
         if self.macabre:
             self.button(preference_row, "Check for updates", lambda: self.check_app_update(manual=True)).pack(
                 anchor="w", pady=(5, 0))
+        self._custom_themes_card()
         box = self.card(self.body, engraved=not self.macabre)
         box.pack(fill="both", expand=True)
         files_bar = tk.Frame(box, bg=self.palette.panel)
@@ -3739,6 +4257,9 @@ class Studio(tk.Tk):
     def maybe_check_app_update(self):
         self.app_update_timer = None
         if self.auto_update:
+            if self.__dict__.get("job"):
+                self.app_update_timer = self.after(60000, self.maybe_check_app_update)
+                return
             self.check_app_update(manual=False)
             self.app_update_timer = self.after(15 * 60 * 1000, self.maybe_check_app_update)
 
@@ -3932,6 +4453,43 @@ class Studio(tk.Tk):
         self.update_projects()
         self.show("Workspace")
 
+    def _capture_launch_project(self):
+        """Remember which project the next job completion belongs to.
+
+        Mirrors the FairBench launch capture (``fairbench_project_index``)
+        and the integrity check's launch-time project copy: completion
+        marking must use the project that was active at launch, never
+        whatever project happens to be selected when the job ends.
+        """
+        state = self.__dict__.get("state") or {}
+        index = state.get("active") if isinstance(state, dict) else None
+        if isinstance(index, int):
+            self._launch_project_index = index
+            self.fairbench_project_index = index
+
+    def _sync_picker_guards(self):
+        """Disable the theme and project pickers while a job is active.
+
+        A disabled dropdown does not open its menu, so the theme or the
+        project cannot change mid-job; both pickers re-enable on
+        completion. The project picker also stays disabled when there
+        are no project kits, matching ``update_projects``.
+        """
+        busy = bool(self.__dict__.get("job"))
+        state = self.__dict__.get("state") or {}
+        projects = state.get("projects") if isinstance(state, dict) else None
+        for name in ("theme_picker", "project_picker"):
+            picker = self.__dict__.get(name)
+            if picker is None:
+                continue
+            enabled = not busy
+            if name == "project_picker" and projects is not None and not projects:
+                enabled = False
+            try:
+                picker.configure(state="normal" if enabled else "disabled")
+            except (AttributeError, TypeError, ValueError, tk.TclError):
+                pass
+
     def available(self):
         if self.job:
             raise ValueError("Wait for the current build or benchmark to finish.")
@@ -4018,11 +4576,13 @@ class Studio(tk.Tk):
             self.project, item,
             elevated=bool(self.elevate.get()) if hasattr(self, "elevate") else bool(self.project.get("elevated", True)))
         self.fairbench_run = run_info
-        self.fairbench_project_index = self.state["active"]
+        self._capture_launch_project()
         self.job = (run_info["proc"], "FairBench", self.kit)
         self.start_disk_guard(self.project.get("root"), run_info["root"], self.project.get("cache_dir"),
                               self.project.get("build_dir"))
-        self.status.set(f"FairBench running · {item.get('name') or item.get('slug')} ({item.get('profile')})")
+        base = f"FairBench running · {item.get('name') or item.get('slug')} ({item.get('profile')})"
+        self.status.set(base)
+        self._begin_run_progress(base)
         self.sync_motion()
 
     def start_queue_runner(self, selected_ids=None):
@@ -4053,12 +4613,13 @@ class Studio(tk.Tk):
             self.queue_active = False
             self._sha_continue_decision = None
             self.active_queue_item_id = ""
+            self._launch_project_index = None
             self.status.set("Run queue finished")
             self.render_queue_panel()
             return
         nxt["status"] = "running"
         self.active_queue_item_id = nxt["id"]
-        self.fairbench_project_index = self.state["active"]
+        self._capture_launch_project()
         self.save()
         self.render_queue_panel()
         try:
@@ -4092,6 +4653,7 @@ class Studio(tk.Tk):
                 self.start_disk_guard(root, self.project.get("build_dir"))
                 self.activity_zip_project = dict(self.project) if destination else None
                 self.status.set(f"Benchmark starting · {item.get('name') or item.get('slug')}")
+                self._begin_run_progress(f"Benchmark running · {item.get('name') or item.get('slug')}", only)
                 self.sync_motion()
 
             def cancel(error=None):
@@ -4156,6 +4718,7 @@ class Studio(tk.Tk):
                 self.start_disk_guard(root, self.project.get("build_dir"))
                 self.activity_zip_project = dict(self.project) if destination else None
                 self.status.set("Benchmark starting")
+                self._begin_run_progress("Benchmark running", only)
                 self.sync_motion()
 
             self.confirm_run_integrity(slugs, proceed, cancel_integrity)
@@ -4210,6 +4773,10 @@ class Studio(tk.Tk):
                 self.messages.put((True, f"{label} finished"))
         thread = threading.Thread(target=worker, daemon=True)
         self.job = (thread, label, self.kit)
+        if not self.__dict__.get("active_queue_item_id"):
+            # Queue launches already captured their project in advance_queue.
+            self._capture_launch_project()
+        self._begin_run_progress(f"{label} running", log_path=log_path)
         if operation == "build":
             self.build_transfer = BuildTransfer(project["name"], log_path)
             self.refresh_build_transfer()
@@ -4266,7 +4833,8 @@ class Studio(tk.Tk):
                     self.show_fairbench_failed(result)
                     result["ui_status"] = ("FairBench cancelled" if result.get("status") == "CANCELLED" else "FairBench invalid")
                 project["fairbench_last"] = {key: result.get(key, "") for key in
-                                             ("status", "zip_path", "failed_run_dir", "reason", "log", "ui_status")}
+                                             ("status", "zip_path", "failed_run_dir", "reason", "log", "ui_status",
+                                              "kit_version", "schema", "kit_warning")}
                 core.write_json(core.DATA / "projects.json", self.state)
             return result, guard
         finally:
@@ -4275,6 +4843,7 @@ class Studio(tk.Tk):
             self._fairbench_pending = None
             self.fairbench_run = None
             self.job = None
+            self._clear_run_progress()
 
     def show_fairbench_failed(self, result):
         dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
@@ -4306,16 +4875,111 @@ class Studio(tk.Tk):
         self.button(row, "Close", dialog.destroy).pack(side="right")
         dialog.bind("<Escape>", lambda _: dialog.destroy())
 
+    def _begin_run_progress(self, base, slug="", log_path=None):
+        self.run_tailer = core.LogTailer(None)
+        self._run_progress_base = base
+        self._run_slug = slug or ""
+        self._run_log_path = Path(log_path) if log_path else None
+        self.run_started_at = time.monotonic()
+        self._run_started_wall = time.time()
+        self._run_progress_tick = 0.0
+        self._sync_picker_guards()
+
+    def _clear_run_progress(self):
+        # __dict__ only: Tk __getattr__ delegation must never be consulted.
+        for name in ("run_tailer", "run_started_at", "_run_progress_base", "_run_slug",
+                     "_run_log_path", "_run_started_wall", "_run_progress_tick"):
+            self.__dict__.pop(name, None)
+        self._sync_picker_guards()
+
+    @staticmethod
+    def _recent_logs(folder, since):
+        """``*.log`` files under folder modified at or after ``since``."""
+        entries = []
+        try:
+            paths = Path(folder).glob("*.log")
+        except OSError:
+            return entries
+        for path in paths:
+            try:
+                if path.is_file():
+                    mtime = path.stat().st_mtime
+                    if mtime >= since:
+                        entries.append((mtime, path))
+            except OSError:
+                continue
+        return entries
+
+    def _run_progress_log(self):
+        job = self.__dict__.get("job")
+        if not job:
+            return None
+        if job[1] == "FairBench":
+            run = self.__dict__.get("fairbench_run") or {}
+            return Path(run["log"]) if run.get("log") else None
+        stored = self.__dict__.get("_run_log_path")
+        if stored:
+            # Custom-kit jobs know their exact studio log at launch.
+            return Path(stored)
+        since = self.__dict__.get("_run_started_wall", 0) - 5
+        if job[1] in ("Custom build", "Custom benchmark"):
+            entries = self._recent_logs(Path(job[2]) / "studio-logs", since)
+            return max(entries, key=lambda entry: entry[0])[1] if entries else None
+        if job[1] != "Benchmark":
+            return None
+        entries = self._recent_logs(Path(job[2]) / "results", since)
+        slug = self.__dict__.get("_run_slug", "")
+        if slug:
+            preferred = [entry for entry in entries if entry[1].name.startswith(f"{slug}-")]
+            if not preferred:
+                # Elapsed-only: never tail the newest unrelated results log
+                # when this run's slug-scoped log has not appeared yet.
+                return None
+            entries = preferred
+        return max(entries, key=lambda entry: entry[0])[1] if entries else None
+
+    def _poll_run_progress(self):
+        # Throttled to 2/sec: the 350ms poll tick would re-set the status text
+        # almost 3 times a second for a seconds-scale elapsed clock. The tail
+        # reads above stay incremental.
+        try:
+            started = self.__dict__.get("run_started_at")
+            tailer = self.__dict__.get("run_tailer")
+            guard = self.__dict__.get("disk_guard")
+            if started is None or tailer is None or not self.__dict__.get("job"):
+                return
+            if guard is not None and getattr(guard, "tripped", ""):
+                return
+            now = time.monotonic()
+            if now - self.__dict__.get("_run_progress_tick", 0) < 0.5:
+                return
+            self._run_progress_tick = now
+            log = self._run_progress_log()
+            if log is not None:
+                tailer.retarget(log)
+                tailer.read_new()
+            phase = core.run_phase_line(tailer.tail_lines())
+            base = self.__dict__.get("_run_progress_base") or "Running"
+            text = f"{base} · {core.format_elapsed(now - started)}"
+            if phase:
+                text = f"{text} · {phase}"
+            if text != self.status.get():
+                self.status.set(text[:180])
+        except Exception:
+            pass
+
     def poll(self):
         self.poll_timer = None
         try:
             self.poll_gpu_hang()
             self.poll_tdr_reset()
-            self.poll_updates()
-            self.poll_activity_catalog()
+            if not self.job:
+                # No network update polls while a job runs; they resume when idle.
+                self.poll_updates()
+                self.poll_activity_catalog()
+                self.poll_latest_refs()
+                self.poll_app_update()
             self.poll_visibility()
-            self.poll_latest_refs()
-            self.poll_app_update()
             self.poll_integrity()
             if not self.job:
                 return
@@ -4329,12 +4993,14 @@ class Studio(tk.Tk):
                 self.enforce_disk_guard(proc, kit)
                 code = proc.poll()
                 if code is None:
+                    self._poll_run_progress()
                     return
                 try:
                     proc.wait(timeout=2)
                 except Exception:
                     pass
                 guard = self.stop_disk_guard()
+                self._clear_run_progress()
                 if label == "FairBench":
                     if getattr(self, "_fairbench_pending", None) is None:
                         self._begin_fairbench_collect(code, guard)
@@ -4375,6 +5041,7 @@ class Studio(tk.Tk):
                     if build_action and self.page == "Builds" and self.kit == kit:
                         lines = self.log_excerpt(self.build_log).splitlines()
                         self.build_status.configure(text=(lines[-1][:100] if lines else label))
+                    self._poll_run_progress()
                     return
                 job_success = bool(success)
                 if not success:
@@ -4386,6 +5053,7 @@ class Studio(tk.Tk):
                         messagebox.showerror(label, detail, parent=self)
                     status = label + " failed"
             self.job = None
+            self._clear_run_progress()
             self.build_job = ""
             self.build_transfer = None
             self.refresh_build_transfer()
@@ -4393,7 +5061,15 @@ class Studio(tk.Tk):
             if self.queue_visible_btn and self.queue_visible_btn.winfo_exists():
                 self.queue_visible_btn.configure(text="Queue visible")
             if self.active_queue_item_id:
-                items = core.project_run_queue(self.project)
+                # Mark the item on the project captured at launch, so a
+                # project switch mid-job can never mis-mark another kit.
+                launch_index = self.__dict__.get("_launch_project_index")
+                launched_projects = (self.__dict__.get("state") or {}).get("projects", [])
+                if isinstance(launch_index, int) and 0 <= launch_index < len(launched_projects):
+                    owner = launched_projects[launch_index]
+                else:
+                    owner = self.project
+                items = core.project_run_queue(owner)
                 item = next((it for it in items if it.get("id") == self.active_queue_item_id), None)
                 if item:
                     item["status"] = "done" if job_success else ("cancelled" if "cancelled" in status.lower() else "error")
@@ -4405,6 +5081,7 @@ class Studio(tk.Tk):
                     self._sha_continue_decision = None
                 self.save()
                 self.render_queue_panel()
+            self._launch_project_index = None
             self.status.set(status)
             success = job_success
             if kit == self.kit:
@@ -4501,6 +5178,7 @@ class Studio(tk.Tk):
                 self.messages.put((True, f"{benchmark_status} · {status}" if benchmark_status else status))
         thread = threading.Thread(target=worker, daemon=True)
         self.job = (thread, "ZIP export", Path(project["root"]))
+        self._sync_picker_guards()
         self.status.set("Copying benchmark ZIPs")
         thread.start()
 
@@ -4606,6 +5284,8 @@ class Studio(tk.Tk):
         self.results_screen_text.tag_configure("pass", foreground="#F0FF4A", font=("Consolas", 9, "bold"))
         self.results_screen_text.tag_configure("fail", foreground="#FF4D6D", font=("Consolas", 9, "bold"))
         self.results_screen_text.tag_configure("hold", foreground="#FFB347", font=("Consolas", 9, "bold"))
+        self.results_screen_text.tag_configure("reject", foreground="#FFEDED", background="#C62828",
+                                               font=("Consolas", 9, "bold"))
         tools = self.card(self.body, engraved=not self.macabre)
         tools.pack(fill="x", pady=(0, 9))
         controls = tk.Frame(tools, bg=self.palette.panel)
@@ -4741,6 +5421,7 @@ class Studio(tk.Tk):
                                   else "false" if (record or {}).get("console_values_held") is False else "—"),
         }
         colors = {"PASS": self.palette.success, "FAIL": self.palette.danger, "HOLD": self.palette.warning,
+                  "REJECT": self.palette.danger,
                   "true": self.palette.success, "false": self.palette.danger}
         for key, label in labels.items():
             text = str(values.get(key, "—"))
@@ -4802,7 +5483,7 @@ class Studio(tk.Tk):
         badges = []
         for key in ("G1", "G2", "G3", "G4", "Item 5", "consoleValuesHeld"):
             val = str(strip.get(key, "—"))
-            tag = "pass" if val in ("PASS", "true") else "fail" if val in ("FAIL", "false") else "hold" if val == "HOLD" else "value"
+            tag = gate_strip_tag(val)
             badges.append((f"{key}={val}", tag))
         for idx, (text, tag) in enumerate(badges):
             widget.insert("end", text + ("    " if idx < len(badges) - 1 else "\n"), tag)

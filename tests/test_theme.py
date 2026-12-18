@@ -6,10 +6,14 @@ integration points that need no window: custom-theme discovery,
 stored/display name resolution, and unknown-slug fallback.
 """
 import json
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -125,8 +129,9 @@ class ThemeSchemaTests(unittest.TestCase):
             bench_theme.validate_theme_data(valid_data(palette="#101820"))
 
     def test_short_hex_is_normalized(self):
-        spec = bench_theme.validate_theme_data({"name": "Short", "palette": {"bg": "#AbC"}})
-        self.assertEqual(spec.palette["bg"], "#aabbcc")
+        # Accent (not bg): light text on a light bg now fails contrast.
+        spec = bench_theme.validate_theme_data({"name": "Short", "palette": {"accent": "#AbC"}})
+        self.assertEqual(spec.palette["accent"], "#aabbcc")
 
     def test_save_load_round_trip(self):
         spec = bench_theme.validate_theme_data(valid_data())
@@ -204,14 +209,18 @@ class DeskIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.saved_themes = dict(desk.CUSTOM_THEMES)
         self.saved_names = dict(desk.CUSTOM_NAMES)
+        self.saved_warnings = dict(desk.CUSTOM_THEME_WARNINGS)
         desk.CUSTOM_THEMES.clear()
         desk.CUSTOM_NAMES.clear()
+        desk.CUSTOM_THEME_WARNINGS.clear()
 
     def tearDown(self):
         desk.CUSTOM_THEMES.clear()
         desk.CUSTOM_THEMES.update(self.saved_themes)
         desk.CUSTOM_NAMES.clear()
         desk.CUSTOM_NAMES.update(self.saved_names)
+        desk.CUSTOM_THEME_WARNINGS.clear()
+        desk.CUSTOM_THEME_WARNINGS.update(self.saved_warnings)
 
     def write_theme(self, root, payload, filename="mine.json"):
         folder = root / "themes"
@@ -305,6 +314,168 @@ class DeskIntegrationTests(unittest.TestCase):
         copy = bench_theme.lunar_dark_defaults()
         self.assertEqual(converted["palette"], copy["palette"])
         self.assertEqual(converted["layout"], copy["layout"])
+
+    def test_create_delete_reload_custom_theme_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            slug, path = desk.create_custom_theme(root, "Vice Kid", "", "Vice City Nights")
+            self.assertEqual(slug, "vice-kid")
+            self.assertEqual(path, root / "themes" / "vice-kid.json")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((raw["name"], raw["slug"], raw["extends"]),
+                             ("Vice Kid", "vice-kid", "Vice City Nights"))
+            theme = desk.resolve_theme("custom:vice-kid")
+            # Reloaded from disk, hex colors normalize to lowercase.
+            self.assertEqual(theme.palette.bg, THEMES["Vice City Nights"].palette.bg.lower())
+            self.assertEqual(desk.theme_picker_values(), list(THEMES) + ["Vice Kid"])
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                desk.create_custom_theme(root, "Vice Kid", "", "Vice City Nights")
+            with self.assertRaisesRegex(ValueError, "base theme"):
+                desk.create_custom_theme(root, "X", "", "No Such Theme")
+            # A hand edit is picked up by reload, including a rename.
+            raw["name"] = "Renamed Kid"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            desk.reload_custom_themes(root)
+            self.assertEqual(desk.CUSTOM_NAMES["vice-kid"], "Renamed Kid")
+            self.assertEqual(desk.theme_picker_values(), list(THEMES) + ["Renamed Kid"])
+            desk.delete_custom_theme(root, "vice-kid")
+            self.assertFalse(path.exists())
+            self.assertEqual(desk.theme_picker_values(), list(THEMES))
+            self.assertEqual(desk.theme_name("custom:vice-kid"), DEFAULT_THEME)
+            self.assertIs(desk.resolve_theme("custom:vice-kid"), THEMES[DEFAULT_THEME])
+            self.assertEqual(desk.theme_display("custom:vice-kid"), DEFAULT_THEME)
+
+    def test_save_custom_theme_background_updates_registry_and_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            slug, path = desk.create_custom_theme(root, "Bg Kid", "bg-kid", "Lunar Dark")
+            desk.save_custom_theme_background(root, slug, "wall.png", "12", "-4", "se", "cover", "0.85")
+            background = desk.CUSTOM_THEMES[slug].background
+            self.assertEqual(
+                (background.image, background.x, background.y,
+                 background.anchor, background.mode, background.opacity),
+                ("wall.png", 12, -4, "se", "cover", 0.85))
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["background"]["image"], "wall.png")
+            self.assertEqual(raw["background"]["x"], 12)
+            with self.assertRaisesRegex(ValueError, "background.opacity"):
+                desk.save_custom_theme_background(root, slug, "wall.png", "0", "0", "nw", "native", "2")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["background"]["opacity"], 0.85)
+
+    def test_picker_refresh_and_overlay_field_loading(self):
+        class FakeVar:
+            def __init__(self, value=""):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        class FakePicker:
+            def __init__(self):
+                self.values = None
+                self.text = None
+
+            def configure(self, **kwargs):
+                self.values = kwargs.get("values")
+
+            def set(self, value):
+                self.text = value
+
+            def get(self):
+                return self.text
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_theme(root, valid_data())
+            desk.discover_custom_themes(root)
+            studio = object.__new__(desk.Studio)
+            studio.state = {"theme": "custom:my-theme"}
+            studio.theme_picker = FakePicker()
+            studio._refresh_theme_picker()
+            self.assertEqual(studio.theme_picker.values, list(THEMES) + ["My Theme"])
+            self.assertEqual(studio.theme_picker.text, "My Theme")
+            studio._custom_theme_choice = FakeVar("My Theme")
+            self.assertEqual(studio._selected_custom_slug(), "my-theme")
+            studio._overlay_image = FakeVar()
+            studio._overlay_x = FakeVar()
+            studio._overlay_y = FakeVar()
+            studio._overlay_anchor = FakeVar()
+            studio._overlay_mode = FakeVar()
+            studio._overlay_opacity = FakeVar()
+            studio._load_overlay_fields("my-theme")
+            self.assertEqual(
+                (studio._overlay_image.get(), studio._overlay_x.get(), studio._overlay_y.get(),
+                 studio._overlay_anchor.get(), studio._overlay_mode.get(),
+                 studio._overlay_opacity.get()),
+                ("wallpaper.png", "12", "-4", "se", "cover", "0.85"))
+            studio._load_overlay_fields(None)
+            self.assertEqual(
+                (studio._overlay_image.get(), studio._overlay_x.get(),
+                 studio._overlay_anchor.get(), studio._overlay_opacity.get()),
+                ("", "0", "center", "1.0"))
+            # Deleting the active custom theme refreshes the picker to Lunar Dark.
+            desk.delete_custom_theme(root, "my-theme")
+            studio._refresh_theme_picker()
+            self.assertEqual(studio.theme_picker.values, list(THEMES))
+            self.assertEqual(studio.theme_picker.text, DEFAULT_THEME)
+            studio._custom_theme_choice.set("")
+            self.assertIsNone(studio._selected_custom_slug())
+
+    def test_discovery_skips_unreadable_theme_and_records_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_theme(root, {"name": "Warn", "slug": "warn",
+                                    "palette": {"muted": "#6d7f92"}}, "warn.json")
+            self.write_theme(root, {"name": "Clean", "slug": "clean"}, "clean.json")
+            # Text equals the default bg: unreadable, skipped like invalid files.
+            self.write_theme(root, {"name": "Flat", "slug": "flat",
+                                    "palette": {"text": "#101820"}}, "flat.json")
+            desk.discover_custom_themes(root)
+            self.assertEqual(sorted(desk.CUSTOM_THEMES), ["clean", "warn"])
+            self.assertEqual(desk.theme_name("custom:flat"), DEFAULT_THEME)
+            warnings = desk.custom_theme_warnings("warn")
+            self.assertTrue(warnings)
+            self.assertTrue(any("palette.muted on palette.bg" in text for text in warnings))
+            self.assertEqual(desk.custom_theme_warnings("clean"), ())
+            self.assertEqual(desk.custom_theme_warnings("missing"), ())
+
+    def test_settings_warning_label_follows_selected_theme(self):
+        class FakeVar:
+            def __init__(self, value=""):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_theme(root, {"name": "Warn", "slug": "warn",
+                                    "palette": {"muted": "#6d7f92"}}, "warn.json")
+            self.write_theme(root, {"name": "Clean", "slug": "clean"}, "clean.json")
+            desk.discover_custom_themes(root)
+            studio = object.__new__(desk.Studio)
+            studio.state = {"theme": "custom:warn"}
+            studio._custom_theme_combo = None
+            studio._overlay_widgets = []
+            studio._custom_theme_choice = FakeVar("Warn")
+            studio._custom_theme_warning_text = FakeVar()
+            for name in ("_overlay_image", "_overlay_x", "_overlay_y",
+                         "_overlay_anchor", "_overlay_mode", "_overlay_opacity"):
+                setattr(studio, name, FakeVar())
+            studio._refresh_custom_theme_controls()
+            text = studio._custom_theme_warning_text.get()
+            self.assertTrue(text.startswith("Contrast warnings:"))
+            self.assertIn("palette.muted on palette.bg", text)
+            studio._custom_theme_choice.set("Clean")
+            studio._refresh_custom_theme_controls()
+            self.assertEqual(studio._custom_theme_warning_text.get(), "")
 
 
 class OverlayRenderTests(unittest.TestCase):
@@ -525,6 +696,542 @@ class ThemeV2Tests(unittest.TestCase):
             bench_theme.save_theme_file(path, spec)
             loaded = bench_theme.load_theme_file(path, bench_theme.lunar_dark_defaults())
         self.assertEqual(loaded, spec)
+
+
+class CustomThemeFileTests(unittest.TestCase):
+    def test_suggest_and_validate_slug(self):
+        self.assertEqual(bench_theme.suggest_slug("My Cool Theme! 2026"), "my-cool-theme-2026")
+        self.assertEqual(bench_theme.validate_slug("  abc-1 "), "abc-1")
+        for bad in ("Bad Slug", "-leading", "a_b", "", "a" * 41, 7, None):
+            with self.subTest(slug=bad):
+                with self.assertRaisesRegex(ValueError, "slug"):
+                    bench_theme.validate_slug(bad)
+        with self.assertRaisesRegex(ValueError, "name"):
+            bench_theme.suggest_slug("!!!")
+        with self.assertRaisesRegex(ValueError, "name"):
+            bench_theme.suggest_slug(None)
+
+    def test_theme_file_path_rejects_traversal(self):
+        self.assertEqual(bench_theme.theme_file_path("/data", "my-theme"),
+                         Path("/data/themes/my-theme.json"))
+        for bad in ("../evil", "a/b", "..", "a\\b"):
+            with self.subTest(slug=bad):
+                with self.assertRaisesRegex(ValueError, "slug"):
+                    bench_theme.theme_file_path("/data", bad)
+
+    def test_create_custom_theme_writes_valid_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            defaults = desk.builtin_defaults("Vice City Nights")
+            spec, path = bench_theme.create_custom_theme(
+                root, "Vice Kid", "", extends="Vice City Nights", defaults=defaults)
+            self.assertEqual(spec.slug, "vice-kid")
+            self.assertEqual(path, root / "themes" / "vice-kid.json")
+            self.assertEqual(spec.extends, "Vice City Nights")
+            self.assertEqual(spec.palette["bg"], THEMES["Vice City Nights"].palette.bg)
+            loaded = bench_theme.load_theme_file(path, defaults)
+            # Hex colors normalize on reload; identity fields round-trip.
+            self.assertEqual((loaded.name, loaded.slug, loaded.extends, loaded.palette["bg"]),
+                             (spec.name, spec.slug, spec.extends,
+                              THEMES["Vice City Nights"].palette.bg.lower()))
+            self.assertEqual(loaded.layout, spec.layout)
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                bench_theme.create_custom_theme(root, "Vice Kid", "", extends="Vice City Nights",
+                                                defaults=defaults)
+            with self.assertRaisesRegex(ValueError, "slug"):
+                bench_theme.create_custom_theme(root, "X", "Bad Slug")
+            with self.assertRaisesRegex(ValueError, "name"):
+                bench_theme.create_custom_theme(root, "  ", "blank-name")
+
+    def test_delete_custom_theme_only_removes_its_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, first = bench_theme.create_custom_theme(root, "First", "first")
+            _, second = bench_theme.create_custom_theme(root, "Second", "second")
+            self.assertEqual(bench_theme.delete_custom_theme(root, "first"), first)
+            self.assertFalse(first.exists())
+            self.assertTrue(second.exists())
+            with self.assertRaises(FileNotFoundError):
+                bench_theme.delete_custom_theme(root, "first")
+            with self.assertRaisesRegex(ValueError, "slug"):
+                bench_theme.delete_custom_theme(root, "Lunar Dark")
+            with self.assertRaisesRegex(ValueError, "slug"):
+                bench_theme.delete_custom_theme(root, "../second")
+            self.assertTrue(second.exists())
+
+    def test_parse_background_form(self):
+        self.assertEqual(
+            bench_theme.parse_background_form(" wall.png ", "12", "-4", "se", "cover", "0.85"),
+            {"image": "wall.png", "x": 12, "y": -4, "anchor": "se",
+             "mode": "cover", "opacity": 0.85})
+        self.assertEqual(
+            bench_theme.parse_background_form("", 5, 6, "nw", "native", 0.5),
+            {"image": None, "x": 5, "y": 6, "anchor": "nw", "mode": "native", "opacity": 0.5})
+        cases = [
+            (("a.png", "1.5", "0", "nw", "native", "0.5"), "background.x"),
+            (("a.png", "0", "abc", "nw", "native", "0.5"), "background.y"),
+            (("a.png", True, "0", "nw", "native", "0.5"), "background.x"),
+            (("a.png", "0", "0", "nw", "native", "2"), "background.opacity"),
+            (("a.png", "0", "0", "nw", "native", True), "background.opacity"),
+            (("a.png", "0", "0", "middle", "native", "0.5"), "background.anchor"),
+            (("a.png", "0", "0", "nw", "zoom", "0.5"), "background.mode"),
+            ((7, "0", "0", "nw", "native", "0.5"), "background.image"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(ValueError, message):
+                    bench_theme.parse_background_form(*args)
+
+    def write_raw(self, root, payload, filename):
+        folder = root / "themes"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / filename
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_update_background_preserves_other_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = self.write_raw(root, {
+                "name": "Hand", "slug": "hand", "extends": "Vice City Nights",
+                "palette": {"accent": "#FF8800"}, "buttons": {"padx": 9},
+                "background": {"image": "a.png", "x": 1, "y": 2, "anchor": "center",
+                               "mode": "stretch", "opacity": 1.0}}, "hand.json")
+            spec, _ = bench_theme.update_custom_theme_background(
+                root, "hand",
+                {"image": "b.png", "x": 5, "y": 6, "anchor": "nw",
+                 "mode": "native", "opacity": 0.5})
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["extends"], "Vice City Nights")
+            self.assertEqual(raw["palette"], {"accent": "#FF8800"})
+            self.assertEqual(raw["buttons"], {"padx": 9})
+            self.assertEqual(
+                (raw["background"]["image"], raw["background"]["x"], raw["background"]["y"],
+                 raw["background"]["anchor"], raw["background"]["mode"],
+                 raw["background"]["opacity"]),
+                ("b.png", 5, 6, "nw", "native", 0.5))
+            self.assertEqual((spec.background.image, spec.background.x), ("b.png", 5))
+            before = path.read_text(encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "background.opacity"):
+                bench_theme.update_custom_theme_background(root, "hand", {"opacity": 1.5})
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            with self.assertRaises(FileNotFoundError):
+                bench_theme.update_custom_theme_background(root, "missing", {"x": 1})
+
+    def test_update_background_replaces_gradient_and_edits_first_layer(self):
+        gradient = {"colors": ["#000000", "#ffffff"], "angle": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = self.write_raw(root, {
+                "name": "Grad", "slug": "grad",
+                "background": {"gradient": gradient, "opacity": 0.9}}, "grad.json")
+            bench_theme.update_custom_theme_background(root, "grad", {"image": "dot.png", "x": 3})
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["background"]["image"], "dot.png")
+            self.assertEqual(raw["background"]["x"], 3)
+            self.assertNotIn("gradient", raw["background"])
+            # Coordinates alone keep an existing gradient layer intact.
+            other = self.write_raw(root, {
+                "name": "Grad2", "slug": "grad2",
+                "background": {"gradient": gradient, "opacity": 0.9}}, "grad2.json")
+            spec, _ = bench_theme.update_custom_theme_background(root, "grad2", {"x": 7})
+            raw = json.loads(other.read_text(encoding="utf-8"))
+            self.assertEqual(raw["background"]["x"], 7)
+            self.assertEqual(raw["background"]["gradient"], gradient)
+            self.assertIsNotNone(spec.background.gradient)
+            # With background_layers, only the first layer is edited.
+            layered = self.write_raw(root, {
+                "name": "Lay", "slug": "lay",
+                "background_layers": [{"gradient": gradient},
+                                      {"image": "two.png", "mode": "native"}]}, "lay.json")
+            bench_theme.update_custom_theme_background(
+                root, "lay", {"image": "one.png", "opacity": 0.4})
+            raw = json.loads(layered.read_text(encoding="utf-8"))
+            self.assertEqual(raw["background_layers"][0]["image"], "one.png")
+            self.assertNotIn("gradient", raw["background_layers"][0])
+            self.assertEqual(raw["background_layers"][1], {"image": "two.png", "mode": "native"})
+
+
+class ContrastTests(unittest.TestCase):
+    def test_known_luminance_and_ratios(self):
+        self.assertEqual(bench_theme.relative_luminance("#000000"), 0.0)
+        self.assertAlmostEqual(bench_theme.relative_luminance("#ffffff"), 1.0, places=9)
+        self.assertAlmostEqual(bench_theme.contrast_ratio("#000000", "#ffffff"), 21.0, places=9)
+        self.assertAlmostEqual(bench_theme.contrast_ratio("#fff", "#000"), 21.0, places=9)
+        self.assertEqual(bench_theme.contrast_ratio("#123456", "#123456"), 1.0)
+        ratio = bench_theme.contrast_ratio("#767676", "#ffffff")
+        self.assertEqual(ratio, bench_theme.contrast_ratio("#ffffff", "#767676"))
+        self.assertAlmostEqual(ratio, 4.54, places=2)
+        self.assertAlmostEqual(bench_theme.contrast_ratio("#777777", "#ffffff"), 4.48, places=2)
+        for bad in ("red", "#12345", 12, None):
+            with self.subTest(color=bad):
+                with self.assertRaises(ValueError):
+                    bench_theme.contrast_ratio(bad, "#ffffff")
+
+    def test_builtin_palettes_have_no_contrast_warnings(self):
+        for name in THEMES:
+            with self.subTest(theme=name):
+                defaults = desk.builtin_defaults(name)
+                self.assertEqual(bench_theme.contrast_warnings(defaults["palette"]), ())
+                _spec, warnings = bench_theme.validate_theme_data_with_warnings(
+                    {"name": name}, defaults)
+                self.assertEqual(warnings, ())
+
+    def test_body_pair_below_target_warns_but_still_loads(self):
+        data = {"name": "Warn", "palette": {"muted": "#6d7f92"}}
+        spec = bench_theme.validate_theme_data(data)
+        self.assertEqual(spec.palette["muted"], "#6d7f92")
+        _loaded, warnings = bench_theme.validate_theme_data_with_warnings(data)
+        self.assertTrue(any("palette.muted on palette.bg" in text for text in warnings))
+        self.assertTrue(all("4.5:1" in text for text in warnings))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "warn.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(bench_theme.load_theme_file(path).slug, "warn")
+            _spec, file_warnings = bench_theme.load_theme_file_with_warnings(path)
+            self.assertEqual(file_warnings, warnings)
+
+    def test_pairs_below_minimum_are_errors(self):
+        cases = [
+            ({"text": "#101820"}, "palette.text on palette.bg"),
+            ({"action_solid": "#10212a"}, "palette.action_text on palette.action_solid"),
+            ({"select": "#edf3f8"}, "palette.text on palette.select"),
+            ({"danger": "#263847"}, "palette.danger on palette.button"),
+        ]
+        for palette, pair in cases:
+            with self.subTest(pair=pair):
+                data = {"name": "Flat", "palette": palette}
+                with self.assertRaises(ValueError) as caught:
+                    bench_theme.validate_theme_data(data)
+                self.assertIn(pair, str(caught.exception))
+                self.assertIn("3.0:1", str(caught.exception))
+
+    def test_error_threshold_boundary_on_white_surfaces(self):
+        surfaces = {key: "#ffffff" for key in
+                    ("bg", "side", "panel", "field", "alt", "select", "button", "action_solid")}
+        base = {**surfaces, "muted": "#767676", "danger": "#000000", "action_text": "#000000"}
+        # #949494 on white is 3.03:1: warns for body text, still loads.
+        spec, warnings = bench_theme.validate_theme_data_with_warnings(
+            {"name": "Edge", "palette": {**base, "text": "#949494"}})
+        self.assertEqual(spec.palette["text"], "#949494")
+        self.assertTrue(warnings)
+        # #959595 on white is 2.99:1: unreadable, an error.
+        with self.assertRaisesRegex(ValueError, "contrast"):
+            bench_theme.validate_theme_data({"name": "Edge", "palette": {**base, "text": "#959595"}})
+
+    def test_contrast_warnings_helper_thresholds(self):
+        self.assertTrue(bench_theme.contrast_warnings({"bg": "#ffffff", "muted": "#777777"}))
+        self.assertEqual(bench_theme.contrast_warnings({"bg": "#ffffff", "muted": "#767676"}), ())
+
+    def test_list_custom_themes_skips_unreadable_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "themes"
+            folder.mkdir()
+            (folder / "warn.json").write_text(json.dumps(
+                {"name": "Warn", "slug": "warn", "palette": {"muted": "#6d7f92"}}), encoding="utf-8")
+            (folder / "flat.json").write_text(json.dumps(
+                {"name": "Flat", "slug": "flat", "palette": {"text": "#101820"}}), encoding="utf-8")
+            found = bench_theme.list_custom_themes(root)
+        self.assertEqual([slug for slug, _name, _path in found], ["warn"])
+
+
+class ThemeDiscoveryRobustnessTests(unittest.TestCase):
+    def write_raw(self, root, payload, filename):
+        folder = root / "themes"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / filename
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_duplicate_slug_first_file_wins_with_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = self.write_raw(root, {"name": "First", "slug": "dup",
+                                          "palette": {"bg": "#010203"}}, "aaa.json")
+            self.write_raw(root, {"name": "Second", "slug": "dup"}, "bbb.json")
+            found, warnings = bench_theme.list_custom_themes_with_warnings(
+                root, desk.builtin_defaults())
+            self.assertEqual(found, [("dup", "First", first)])
+            self.assertTrue(any("duplicate slug" in text for text in warnings["bbb.json"]))
+
+    def test_duplicate_display_name_skipped_with_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_raw(root, {"name": "Twin", "slug": "twin-one"}, "aaa.json")
+            self.write_raw(root, {"name": "Twin", "slug": "twin-two"}, "bbb.json")
+            found, warnings = bench_theme.list_custom_themes_with_warnings(
+                root, desk.builtin_defaults())
+            self.assertEqual([(slug, name) for slug, name, _ in found],
+                             [("twin-one", "Twin")])
+            self.assertTrue(any("duplicate display name" in text
+                                for text in warnings["bbb.json"]))
+
+    def test_builtin_name_impostor_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_raw(root, {"name": "Lunar Dark", "slug": "impostor"}, "aaa.json")
+            self.write_raw(root, {"name": "lunar dark", "slug": "impostor-2"}, "bbb.json")
+            found, warnings = bench_theme.list_custom_themes_with_warnings(
+                root, desk.builtin_defaults(), builtin_names=list(THEMES))
+            self.assertEqual(found, [])
+            self.assertTrue(any("built-in" in text for text in warnings["aaa.json"]))
+            self.assertTrue(any("built-in" in text for text in warnings["bbb.json"]))
+
+    def test_oversize_theme_json_rejected_and_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "themes"
+            folder.mkdir()
+            big = folder / "big.json"
+            big.write_text(json.dumps({"name": "Big", "slug": "big"})
+                           + " " * (bench_theme.MAX_THEME_FILE_BYTES + 1),
+                           encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                bench_theme.read_theme_data(big)
+            found, warnings = bench_theme.list_custom_themes_with_warnings(root)
+            self.assertEqual(found, [])
+            self.assertTrue(any("size limit" in text for text in warnings["big.json"]))
+
+    def test_create_rejects_duplicate_and_builtin_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bench_theme.create_custom_theme(root, "Taken", "taken-one")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                bench_theme.create_custom_theme(root, "Taken", "taken-two")
+            with self.assertRaisesRegex(ValueError, "collides with a built-in"):
+                bench_theme.create_custom_theme(root, "Lunar Dark", "impostor",
+                                                builtin_names=list(THEMES))
+
+    def test_slug_operations_target_file_carrying_the_slug(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mine = self.write_raw(root, {"name": "Mine", "slug": "mine"}, "zzz.json")
+            other = self.write_raw(root, {"name": "Other", "slug": "other"}, "mine.json")
+            spec, _path = bench_theme.update_custom_theme_background(
+                root, "mine", {"x": 3})
+            self.assertEqual(spec.background.x, 3)
+            self.assertEqual(json.loads(mine.read_text(encoding="utf-8"))["background"]["x"], 3)
+            self.assertEqual(bench_theme.delete_custom_theme(root, "mine"), mine)
+            self.assertFalse(mine.exists())
+            self.assertTrue(other.exists())
+
+
+class DeskDiscoveryRobustnessTests(unittest.TestCase):
+    def setUp(self):
+        self.saved_themes = dict(desk.CUSTOM_THEMES)
+        self.saved_names = dict(desk.CUSTOM_NAMES)
+        self.saved_warnings = dict(desk.CUSTOM_THEME_WARNINGS)
+        desk.CUSTOM_THEMES.clear()
+        desk.CUSTOM_NAMES.clear()
+        desk.CUSTOM_THEME_WARNINGS.clear()
+
+    def tearDown(self):
+        desk.CUSTOM_THEMES.clear()
+        desk.CUSTOM_THEMES.update(self.saved_themes)
+        desk.CUSTOM_NAMES.clear()
+        desk.CUSTOM_NAMES.update(self.saved_names)
+        desk.CUSTOM_THEME_WARNINGS.clear()
+        desk.CUSTOM_THEME_WARNINGS.update(self.saved_warnings)
+
+    def write_theme(self, root, payload, filename="mine.json"):
+        folder = root / "themes"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / filename).write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_discovery_skips_collisions_and_records_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_theme(root, {"name": "Dup One", "slug": "dup",
+                                    "palette": {"bg": "#010203"}}, "aaa.json")
+            self.write_theme(root, {"name": "Dup Two", "slug": "dup"}, "bbb.json")
+            self.write_theme(root, {"name": "Twin", "slug": "named-one"}, "ccc.json")
+            self.write_theme(root, {"name": "Twin", "slug": "named-two"}, "ddd.json")
+            self.write_theme(root, {"name": "Lunar Dark", "slug": "impostor"}, "eee.json")
+            self.write_theme(root, {"name": "Good", "slug": "good"}, "fff.json")
+            desk.discover_custom_themes(root)
+            self.assertEqual(sorted(desk.CUSTOM_THEMES), ["dup", "good", "named-one"])
+            self.assertEqual(desk.resolve_theme("custom:dup").palette.bg, "#010203")
+            self.assertTrue(any("duplicate slug" in text
+                                for text in desk.custom_theme_warnings("dup")))
+            self.assertTrue(any("duplicate display name" in text
+                                for text in desk.custom_theme_warnings("named-two")))
+            self.assertTrue(any("built-in" in text
+                                for text in desk.custom_theme_warnings("impostor")))
+            picker = desk.theme_picker_values()
+            self.assertEqual(picker.count("Lunar Dark"), 1)
+            self.assertEqual(len(picker), len(set(picker)))
+            self.assertEqual(desk.theme_stored("Lunar Dark"), "Lunar Dark")
+            self.assertEqual(desk.theme_stored("Dup One"), "custom:dup")
+
+    def test_discovery_skips_oversize_theme_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "themes"
+            folder.mkdir()
+            (folder / "big.json").write_text(
+                json.dumps({"name": "Big", "slug": "big"})
+                + " " * (bench_theme.MAX_THEME_FILE_BYTES + 1), encoding="utf-8")
+            (folder / "good.json").write_text(
+                json.dumps({"name": "Good", "slug": "good"}), encoding="utf-8")
+            desk.discover_custom_themes(root)
+            self.assertEqual(list(desk.CUSTOM_THEMES), ["good"])
+
+    def test_deep_extends_chain_skips_beyond_depth_without_recursion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(200):
+                payload = {"name": f"Chain {index}", "slug": f"t{index:03d}"}
+                if index:
+                    payload["extends"] = f"custom:t{index - 1:03d}"
+                self.write_theme(root, payload, f"t{index:03d}.json")
+            desk.discover_custom_themes(root)  # must not raise RecursionError
+            self.assertIn("t000", desk.CUSTOM_THEMES)
+            self.assertIn("t010", desk.CUSTOM_THEMES)
+            self.assertNotIn("t011", desk.CUSTOM_THEMES)
+            self.assertNotIn("t199", desk.CUSTOM_THEMES)
+            self.assertTrue(any("deeper" in text
+                                for text in desk.custom_theme_warnings("t011")))
+
+    def test_picker_labels_disambiguate_collisions(self):
+        for slug, name in (("alpha", "Twin"), ("beta", "Twin"), ("gamma", "Lunar Dark")):
+            desk.CUSTOM_THEMES[slug] = THEMES[DEFAULT_THEME]
+            desk.CUSTOM_NAMES[slug] = name
+        self.assertEqual(desk.theme_display("custom:alpha"), "Twin (alpha)")
+        self.assertEqual(desk.theme_display("custom:beta"), "Twin (beta)")
+        self.assertEqual(desk.theme_display("custom:gamma"), "Lunar Dark (gamma)")
+        self.assertEqual(desk.theme_stored("Twin (alpha)"), "custom:alpha")
+        self.assertEqual(desk.theme_stored("Twin (beta)"), "custom:beta")
+        self.assertEqual(desk.theme_stored("Lunar Dark (gamma)"), "custom:gamma")
+        self.assertEqual(desk.theme_stored("Lunar Dark"), "Lunar Dark")
+        picker = desk.theme_picker_values()
+        self.assertEqual(len(picker), len(set(picker)))
+
+    def test_settings_selection_targets_exact_slug(self):
+        class FakeVar:
+            def __init__(self, value=""):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        for slug, name in (("alpha", "Twin"), ("beta", "Twin")):
+            desk.CUSTOM_THEMES[slug] = THEMES[DEFAULT_THEME]
+            desk.CUSTOM_NAMES[slug] = name
+        studio = object.__new__(desk.Studio)
+        studio.state = {}
+        studio._custom_theme_combo = None
+        studio._overlay_widgets = []
+        studio._custom_theme_choice = FakeVar("Twin (beta)")
+        studio._custom_theme_warning_text = FakeVar()
+        for name in ("_overlay_image", "_overlay_x", "_overlay_y",
+                     "_overlay_anchor", "_overlay_mode", "_overlay_opacity"):
+            setattr(studio, name, FakeVar())
+        self.assertEqual(studio._selected_custom_slug(), "beta")
+        studio._refresh_custom_theme_controls(select_slug="alpha")
+        self.assertEqual(studio._custom_theme_choice.get(), "Twin (alpha)")
+        self.assertEqual(studio._selected_custom_slug(), "alpha")
+
+    def test_create_rejects_builtin_and_duplicate_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(ValueError, "collides with a built-in"):
+                desk.create_custom_theme(root, "Lunar Dark", "", "Lunar Dark")
+            desk.create_custom_theme(root, "Mine", "mine", "Lunar Dark")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                desk.create_custom_theme(root, "Mine", "mine-2", "Lunar Dark")
+
+    def test_delete_by_slug_removes_file_carrying_the_slug(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_theme(root, {"name": "Mine", "slug": "mine"}, "zzz.json")
+            self.write_theme(root, {"name": "Other", "slug": "other"}, "mine.json")
+            desk.discover_custom_themes(root)
+            desk.delete_custom_theme(root, "mine")
+            self.assertFalse((root / "themes" / "zzz.json").exists())
+            self.assertTrue((root / "themes" / "mine.json").exists())
+            self.assertEqual(sorted(desk.CUSTOM_THEMES), ["other"])
+
+
+class ThemeImageCapTests(unittest.TestCase):
+    def tiny_png(self, directory, size=(20, 20)):
+        path = Path(directory) / "dot.png"
+        desk.PilImage.new("RGBA", size, (255, 0, 0, 255)).save(path)
+        return path
+
+    def test_stat_size_cap_falls_back_before_decode(self):
+        if desk.PilImage is None:
+            self.skipTest("Pillow unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.tiny_png(directory)
+            themes = Path(directory) / "themes"
+            themes.mkdir()
+            self.tiny_png(themes)
+            background = bench_theme.BackgroundTokens(image="dot.png", mode="native")
+            with mock.patch.object(desk, "MAX_THEME_IMAGE_BYTES", 10):
+                self.assertIsNone(desk._load_capped_image(path, desk.MAX_OVERLAY_SIZE))
+                self.assertIsNone(desk._overlay_pil_image(background, path, (10, 10), "#000000"))
+                # An oversize layer is skipped; other layers still draw.
+                gradient = bench_theme.BackgroundTokens(
+                    gradient=bench_theme.GradientTokens(colors=("#000000", "#ffffff"), angle=0.0))
+                stacked = desk._overlay_layers_image((gradient, background),
+                                                     directory, (20, 10), "#101820")
+                # Green channel proves the gradient (not the red dot) drew.
+                self.assertGreater(stacked.getpixel((19, 5))[1], 200)
+
+    def test_pixel_cap_falls_back_before_decode(self):
+        if desk.PilImage is None:
+            self.skipTest("Pillow unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.tiny_png(directory, size=(20, 20))
+            background = bench_theme.BackgroundTokens(image="dot.png", mode="native")
+            with mock.patch.object(desk, "MAX_IMAGE_PIXELS", 100):
+                self.assertIsNone(desk._load_capped_image(path, desk.MAX_OVERLAY_SIZE))
+                self.assertIsNone(desk._overlay_pil_image(background, path, (10, 10), "#000000"))
+            self.assertIsNotNone(desk._load_capped_image(path, desk.MAX_OVERLAY_SIZE))
+
+    def test_huge_header_png_rejected_without_a_big_file(self):
+        if desk.PilImage is None:
+            self.skipTest("Pillow unavailable")
+
+        def chunk(kind, payload):
+            return (struct.pack(">I", len(payload)) + kind + payload
+                    + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+
+        ihdr = struct.pack(">IIBBBBB", 8000, 8000, 8, 2, 0, 0, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "huge.png"
+            path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                             + chunk(b"IEND", b""))
+            self.assertLess(path.stat().st_size, 200)
+            self.assertIsNone(desk._load_capped_image(path, desk.MAX_OVERLAY_SIZE))
+
+    def test_truncated_image_falls_back(self):
+        if desk.PilImage is None:
+            self.skipTest("Pillow unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.tiny_png(directory)
+            raw = path.read_bytes()
+            path.write_bytes(raw[:len(raw) // 2])
+            background = bench_theme.BackgroundTokens(image="dot.png", mode="native")
+            self.assertIsNone(desk._overlay_pil_image(background, path, (10, 10), "#000000"))
+
+    def test_tiny_image_loads_and_logo_obeys_the_byte_cap(self):
+        if desk.PilImage is None:
+            self.skipTest("Pillow unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.tiny_png(directory)
+            loaded = desk._load_capped_image(path, (4, 4))
+            self.assertEqual((loaded.size, loaded.mode), ((20, 20), "RGBA"))
+            studio = object.__new__(desk.Studio)
+            studio.theme = SimpleNamespace(
+                layout=SimpleNamespace(logo_size=140),
+                logo=bench_theme.LogoTokens(image=str(path)))
+            with mock.patch.object(desk, "MAX_THEME_IMAGE_BYTES", 10):
+                self.assertIsNone(studio._custom_logo())
 
 
 if __name__ == "__main__":
