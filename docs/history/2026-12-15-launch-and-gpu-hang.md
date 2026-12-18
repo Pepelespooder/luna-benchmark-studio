@@ -1,4 +1,4 @@
-# COWORK.md — LUNA Benchmark Studio state
+# Launch and GPU hang incident
 
 ## 2026-12-15 — Elevation cwd loss + false GPU-hang banner (FIXED in 0.1.5.1; Results-refresh hardening in 0.1.5.2, tests green)
 
@@ -32,3 +32,9 @@ no-code NOTE → exits immediately, no logs; next launch shows stale
 (4 new: hang window, marker window, broker cwd, kit repair). Diff:
 bench_core.py +80/−, benchdesk.py +16, tests +60. Rebuild exe via existing
 PyInstaller spec when shipping.
+
+## Errata — 2026-12-17
+
+The 43-test count above is stale. It described `tests.test_studio` only, at the time of the 0.1.5.1 fix.
+
+At the 2026-12-17 audit, `tests/` held 92 test methods in total. They are spread across `tests/test_studio.py` and `tests/test_scroll.py`. The original entry above is preserved unchanged for history.

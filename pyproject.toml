@@ -1,0 +1,11 @@
+# Tool configuration only. No build-system packaging is defined here,
+# so PyInstaller behaviour is unchanged.
+# Ruff is limited to syntax and undefined-name error classes for this
+# legacy Tk codebase; broader style rules are not enabled.
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

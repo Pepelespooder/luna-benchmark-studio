@@ -1,4 +1,4 @@
-﻿"""Local project, kit and result handling for Benchmark Studio."""
+"""Local project, kit and result handling for Benchmark Studio."""
 from __future__ import annotations
 
 import csv
@@ -27,6 +27,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
+
+from bench_versions import is_prerelease_version, parse_semver, version_key
 
 APP_VERSION = '0.3.0'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
@@ -62,6 +64,9 @@ MAX_GPU_PROBE_REPOS = 50
 MAX_BATCH_BUILDS = 50
 GPU_VENDORS = ("NVIDIA", "AMD", "Intel")
 SHA_STATUSES = frozenset({"verified", "mismatch", "modified", "unpinned", "missing"})
+_FILE_SHA_CACHE = {}
+_FILE_SHA_CACHE_LOCK = threading.Lock()
+_FILE_SHA_CACHE_MAX = 4096
 DEFENDER_STATUSES = frozenset({"clean", "threat", "unavailable", "error"})
 METRICS = {
     "Frame capture average FPS": ("capture", "FPS"),
@@ -396,6 +401,20 @@ def runnable_queue_items(project, selected_ids=None):
     selected = set(selected_ids) if selected_ids is not None else None
     return [item for item in project_run_queue(project)
             if not item.get("paused") and (selected is None or item.get("id") in selected)]
+
+
+def reset_stale_queue_running(state, has_live_job=False):
+    if has_live_job or not isinstance(state, dict):
+        return False
+    changed = False
+    for project in state.get("projects", []):
+        if not isinstance(project, dict):
+            continue
+        for item in project_run_queue(project):
+            if isinstance(item, dict) and item.get("status") == "running":
+                item["status"] = "queued"
+                changed = True
+    return changed
 
 
 def queue_update_item(project, item_id, **changes):
@@ -968,6 +987,25 @@ def file_sha256(path):
     return result
 
 
+def _cached_file_sha256(path):
+    target = Path(path)
+    info = target.stat()
+    key = (str(target), info.st_mtime_ns, info.st_size)
+    with _FILE_SHA_CACHE_LOCK:
+        cached = _FILE_SHA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = file_sha256(target)
+    after = target.stat()
+    if (after.st_mtime_ns, after.st_size) != (info.st_mtime_ns, info.st_size):
+        return digest
+    with _FILE_SHA_CACHE_LOCK:
+        if len(_FILE_SHA_CACHE) >= _FILE_SHA_CACHE_MAX:
+            _FILE_SHA_CACHE.clear()
+        _FILE_SHA_CACHE[key] = digest
+    return digest
+
+
 def virustotal_hash_url(sha256):
     normalized = normalize_sha256(sha256)
     if not normalized:
@@ -1155,7 +1193,10 @@ def repair_release_revisions(root, selected):
 
 def configure_activity(project, game_required=True):
     work = validate_paths(project, game_required, check_game=game_required)
-    if not work.drive or work.drive.startswith("\\\\"):
+    # The local-drive-letter rule is a Windows requirement of the actiVIty
+    # Setup tooling. POSIX paths never carry a drive, so gate it like the
+    # .exe suffix rule in validate_paths.
+    if WINDOWS and (not work.drive or work.drive.startswith("\\\\")):
         raise ValueError("actiVIty Setup requires a local drive letter for its build folder.")
     root = Path(project["root"])
     pm = project["presentmon"]
@@ -3567,7 +3608,7 @@ def _check_file_sha(key, name, category, path, expected="", recorded="", missing
     target = Path(path) if path else None
     if target is None or not target.is_file():
         return _sha_record(key, name, category, target, "missing", "", expected or recorded, missing_detail)
-    actual = file_sha256(target)
+    actual = _cached_file_sha256(target)
     if expected:
         ok = actual == expected
         status = "verified" if ok else "mismatch"
@@ -3659,8 +3700,8 @@ def _matches_cached_agility(work, path):
     path = Path(path)
     if not path.is_file() or path.name not in AGILITY_FILES:
         return False
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    return any(hashlib.sha256(cached.read_bytes()).hexdigest() == digest
+    digest = _cached_file_sha256(path)
+    return any(_cached_file_sha256(cached) == digest
                for cached in (Path(work) / "runtimes").glob(f"D3D12-1.*/{path.name}") if cached.is_file())
 
 
@@ -3804,32 +3845,6 @@ def scan_malware_defender(target, timeout=180):
 # ---------------------------------------------------------------------------
 # App auto-updater (GitHub releases redirect + SHA-256 verification)
 # ---------------------------------------------------------------------------
-
-def parse_semver(value):
-    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
-    if not match:
-        return None
-    parts = tuple(int(p) for p in match.group(1).split("."))
-    return parts + (0,) * (4 - len(parts))
-
-
-def version_key(value):
-    base = parse_semver(value)
-    if base is None:
-        return None
-    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
-    suffix = match.group(2)
-    if not suffix:
-        return base + (1, ())
-    pre = tuple((0, int(part), "") if part.isdigit() else (1, 0, part)
-                for part in re.split(r"[.-]", suffix))
-    return base + (0, pre)
-
-
-def is_prerelease_version(value):
-    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
-    return bool(match and match.group(2))
-
 
 def _run_marker_path():
     return DATA / ".last-run.json"

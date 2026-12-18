@@ -3,6 +3,8 @@ import ast
 import hashlib
 import io
 import json
+import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -26,7 +28,11 @@ def import_bundled_kit(temp_root):
     with mock.patch.object(core, "DATA", temp_root):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*is_reserved.*", category=DeprecationWarning)
-            return core.import_kit(core.BUNDLE, "Bundled")
+            # These tests exercise actiVIty-kit machinery directly, so keep
+            # mode="activity" on every platform. The import_kit default
+            # (keep_activity=WINDOWS) downgrades the kit to "custom" on
+            # Linux, which would skip the activity branches under test.
+            return core.import_kit(core.BUNDLE, "Bundled", keep_activity=True)
 
 
 class FakeResponse:
@@ -1345,6 +1351,8 @@ class StudioTests(unittest.TestCase):
                     "assets": [
                         {"name": "Benchmark-Studio-0.1.6-win-x64.zip",
                          "browser_download_url": "https://example.invalid/Benchmark-Studio-0.1.6-win-x64.zip"},
+                        {"name": "LUNA-Benchmark-Studio-0.1.6-linux-x86_64.tar.gz",
+                         "browser_download_url": "https://example.invalid/LUNA-Benchmark-Studio-0.1.6-linux-x86_64.tar.gz"},
                         {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt"},
                     ],
                 }).encode()
@@ -1352,7 +1360,13 @@ class StudioTests(unittest.TestCase):
         with mock.patch.object(core.urllib.request, "urlopen", return_value=FakeResp()):
             tag, url = core._latest_release_via_api("ScikuVRC/luna-benchmark-studio", {})
         self.assertEqual(tag, "v0.1.6")
-        self.assertTrue(url.endswith("Benchmark-Studio-0.1.6-win-x64.zip"))
+        # _latest_release_via_api picks the host platform's asset
+        # (_platform_release_asset); expect that platform's name, not the
+        # Windows asset on every platform.
+        expected_asset = (
+            "Benchmark-Studio-0.1.6-win-x64.zip" if core.WINDOWS
+            else "LUNA-Benchmark-Studio-0.1.6-linux-x86_64.tar.gz")
+        self.assertTrue(url.endswith(expected_asset), url)
         with mock.patch.object(core.urllib.request, "urlopen",
                                side_effect=core.urllib.error.URLError("offline")):
             self.assertEqual(core._latest_release_via_api("ScikuVRC/luna-benchmark-studio", {}), (None, ""))
@@ -1723,6 +1737,108 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(plan["params"]["Profile"], "series-x")
             self.assertEqual(plan["params"]["PassDurationSec"], 12)
             self.assertEqual(plan["family"], "larp")
+
+    def test_sha_cache_reuses_unchanged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game.exe"
+            game.write_bytes(b"game-v1-data")
+            project = {"root": tmp, "game": str(game)}
+            with mock.patch.object(core, "file_sha256", wraps=core.file_sha256) as hashed:
+                checks = core.verify_project_shas(project)
+                self.assertEqual([item["key"] for item in checks], ["game"])
+                calls = hashed.call_count
+                self.assertGreaterEqual(calls, 1)
+                core.verify_project_shas(project)
+                self.assertEqual(hashed.call_count, calls)
+                game.write_bytes(b"game-v2-other")
+                info = game.stat()
+                os.utime(game, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+                core.verify_project_shas(project)
+                self.assertGreater(hashed.call_count, calls)
+
+    def test_stale_running_rows_reset_and_live_job_untouched(self):
+        project = {"run_queue": [
+            {"id": "a", "status": "running", "last_result": "keep"},
+            {"id": "b", "status": "done", "last_result": "ok"},
+            {"id": "c", "status": "queued", "last_result": ""},
+        ]}
+        state = {"projects": [project]}
+        self.assertFalse(core.reset_stale_queue_running(state, has_live_job=True))
+        self.assertEqual(project["run_queue"][0]["status"], "running")
+        self.assertTrue(core.reset_stale_queue_running(state))
+        self.assertEqual(project["run_queue"][0]["status"], "queued")
+        self.assertEqual(project["run_queue"][0]["last_result"], "keep")
+        self.assertEqual(project["run_queue"][1]["status"], "done")
+        self.assertFalse(core.reset_stale_queue_running(state))
+
+    def test_fairbench_collect_failure_clears_consumed_state(self):
+        studio = object.__new__(Studio)
+        studio.fairbench_messages = queue.Queue()
+        studio.fairbench_run = {"log": "x.log", "root": "x", "started": 0, "item_id": "i1"}
+        studio._fairbench_pending = None
+        studio.job = (mock.Mock(), "FairBench", Path("."))
+        studio.state = {"projects": [{"name": "P"}], "active": 0}
+        studio.fairbench_project_index = 0
+        studio.last_failed_run = ""
+        studio.show_fairbench_failed = mock.Mock()
+        studio.show_benchmark_done = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(core, "DATA", Path(tmp)):
+                with mock.patch.object(core, "collect_fairbench_result",
+                                       side_effect=RuntimeError("collect boom")):
+                    Studio._begin_fairbench_collect(studio, 3, None)
+                    message = studio.fairbench_messages.get(timeout=5)
+                    result, guard = Studio.finish_fairbench_job(studio, message)
+        self.assertEqual(result["status"], "INVALID")
+        self.assertIn("collect boom", result["reason"])
+        self.assertIsNone(guard)
+        self.assertIsNone(studio.fairbench_run)
+        self.assertIsNone(studio._fairbench_pending)
+        self.assertIsNone(studio.job)
+        self.assertEqual(studio.state["projects"][0]["fairbench_last"]["status"], "INVALID")
+
+    def test_integrity_prompt_answered_once_per_queue_run(self):
+        studio = object.__new__(Studio)
+        studio.queue_active = True
+        studio._sha_continue_decision = None
+        studio._integrity_pending = None
+        studio.integrity_messages = queue.Queue()
+        events = []
+        mismatch = [{"key": "game", "name": "Game (game.exe)", "detail": "Expected abc",
+                     "status": "mismatch"}]
+
+        def run_check():
+            studio._integrity_pending = (lambda: events.append("proceed"),
+                                         lambda error=None: events.append("cancel"))
+            studio.integrity_messages.put((True, mismatch))
+            Studio.poll_integrity(studio)
+
+        with mock.patch("benchdesk.messagebox.askyesno", return_value=True) as prompt:
+            run_check()
+            run_check()
+            self.assertEqual(prompt.call_count, 1)
+            self.assertIs(studio._sha_continue_decision, True)
+            studio._sha_continue_decision = False
+            run_check()
+            self.assertEqual(prompt.call_count, 1)
+        self.assertEqual(events, ["proceed", "proceed", "cancel"])
+
+    def test_queue_start_preserves_last_result(self):
+        studio = object.__new__(Studio)
+        item = {"id": "a", "status": "done", "last_result": "Benchmark finished", "paused": False}
+        studio.state = {"projects": [{"run_queue": [item]}], "active": 0}
+        studio.job = None
+        studio.queue_active = False
+        studio._sha_continue_decision = True
+        studio.status = mock.Mock()
+        studio.save = mock.Mock()
+        studio.render_queue_panel = mock.Mock()
+        studio.advance_queue = mock.Mock()
+        Studio.start_queue_runner(studio, None)
+        self.assertEqual(item["status"], "queued")
+        self.assertEqual(item["last_result"], "Benchmark finished")
+        self.assertIsNone(studio._sha_continue_decision)
+        studio.advance_queue.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -22,9 +22,16 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import NamedTuple
 
 import bench_core as core
+import bench_theme
 from bench_art import AssetSheet, VICE_LOGO_STOPS, gradient_logo, sunset_foreground, sway_palms
 from bench_nebula import nebula_beacon
 from bench_scroll import SmoothScrolling
+
+try:
+    from PIL import Image as PilImage, ImageEnhance as PilImageEnhance
+    from PIL import ImageFilter as PilImageFilter, ImageTk as PilImageTk
+except ImportError:  # overlay images degrade to the solid palette background
+    PilImage = PilImageEnhance = PilImageFilter = PilImageTk = None
 
 @dataclass(frozen=True)
 class Palette:
@@ -67,6 +74,18 @@ class Layout:
 class Theme:
     palette: Palette
     layout: Layout
+    # Sparse token overrides (defaults keep every built-in unchanged).
+    # Palette/Layout stay field-exact for the legacy token tests.
+    fonts: bench_theme.FontTokens = bench_theme.FontTokens()
+    buttons: bench_theme.ButtonTokens = bench_theme.ButtonTokens()
+    background: bench_theme.BackgroundTokens = bench_theme.BackgroundTokens()
+    borders: bench_theme.BorderTokens = bench_theme.BorderTokens()
+    scrollbars: bench_theme.ScrollbarTokens = bench_theme.ScrollbarTokens()
+    logo: bench_theme.LogoTokens = bench_theme.LogoTokens()
+    description: str = ""
+    author: str = ""
+    background_layers: tuple = ()  # full stack; () falls back to `background`
+    label: str = ""  # picker display name for custom themes; "" = dict key
 
 
 DEFAULT_THEME = "Lunar Dark"
@@ -131,8 +150,146 @@ THEMES = {
 }
 
 
+# Custom themes discovered from <data dir>/themes/*.json (slug -> Theme).
+# Populated by discover_custom_themes() at startup; empty in unit tests
+# that never call it, where custom: values fall back like unknown names.
+CUSTOM_THEMES = {}
+CUSTOM_NAMES = {}
+
+
+def custom_slug(value):
+    if isinstance(value, str) and value.startswith(bench_theme.CUSTOM_PREFIX):
+        slug = value[len(bench_theme.CUSTOM_PREFIX):]
+        if slug in CUSTOM_THEMES:
+            return slug
+    return None
+
+
 def theme_name(value):
-    return value if isinstance(value, str) and value in THEMES else DEFAULT_THEME
+    """Stored theme value: a built-in name or ``custom:<slug>``.
+
+    Anything else (unknown, corrupt, or an unregistered custom slug)
+    falls back to Lunar Dark, matching the legacy behavior.
+    """
+    if isinstance(value, str) and value in THEMES:
+        return value
+    return value if custom_slug(value) else DEFAULT_THEME
+
+
+def resolve_theme(value):
+    """Theme object for a stored value (built-in or custom)."""
+    choice = theme_name(value)
+    slug = custom_slug(choice)
+    return CUSTOM_THEMES[slug] if slug else THEMES[choice]
+
+
+def theme_display(value):
+    """Picker label for a stored theme value."""
+    choice = theme_name(value)
+    slug = custom_slug(choice)
+    return CUSTOM_NAMES[slug] if slug else choice
+
+
+def theme_stored(display):
+    """Stored value for a picker display label."""
+    if isinstance(display, str):
+        if display in THEMES:
+            return display
+        for slug, name in CUSTOM_NAMES.items():
+            if name == display:
+                return bench_theme.CUSTOM_PREFIX + slug
+    return theme_name(display)
+
+
+def theme_picker_values():
+    return list(THEMES) + [CUSTOM_NAMES[slug] for slug in sorted(CUSTOM_THEMES)]
+
+
+def builtin_defaults(name=DEFAULT_THEME):
+    """Token dicts for bench_theme, converted from a built-in theme."""
+    defaults = bench_theme.lunar_dark_defaults()
+    theme = THEMES[name] if isinstance(name, str) and name in THEMES else THEMES[DEFAULT_THEME]
+    defaults["palette"] = {**vars(theme.palette), "chart": list(theme.palette.chart)}
+    defaults["layout"] = {**vars(theme.layout), "card_padding": list(theme.layout.card_padding)}
+    return defaults
+
+
+def theme_from_spec(spec):
+    p, layout = spec.palette, spec.layout
+    palette = Palette(
+        bg=p["bg"], side=p["side"], panel=p["panel"], line=p["line"], text=p["text"],
+        muted=p["muted"], accent=p["accent"], field=p["field"], alt=p["alt"],
+        select=p["select"], button=p["button"], danger=p["danger"],
+        chart=tuple(p["chart"]), action_text=p["action_text"],
+        action_hover=p["action_hover"], action_solid=p["action_solid"],
+        action_pressed=p["action_pressed"], disabled=p["disabled"],
+        success=p["success"], warning=p["warning"],
+    )
+    tokens = Layout(
+        layout["sidebar_width"], layout["sidebar_padding"], layout["logo_size"],
+        layout["hero_height"], layout["font_delta"], tuple(layout["card_padding"]),
+        layout["row_height"], layout["field_gap"], layout["home_layout"],
+    )
+    return Theme(palette, tokens, fonts=spec.fonts, buttons=spec.buttons,
+                 background=spec.background, borders=spec.borders,
+                 scrollbars=spec.scrollbars, logo=spec.logo,
+                 description=spec.description, author=spec.author,
+                 background_layers=spec.layers, label=spec.name)
+
+
+def _spec_defaults(spec):
+    """Token dicts of a resolved spec, for use as an `extends` base."""
+    data = bench_theme.spec_to_data(spec)
+    return {key: data[key] for key in ("palette", "layout", "fonts", "buttons",
+                                       "background", "background_layers", "borders",
+                                       "scrollbars", "logo")}
+
+
+def _resolve_base(extends, raws, seen):
+    """Base token dicts for an `extends` value (built-in name or slug)."""
+    if not extends:
+        return builtin_defaults()
+    if extends in THEMES:
+        return builtin_defaults(extends)
+    slug = extends[len(bench_theme.CUSTOM_PREFIX):] if extends.startswith(bench_theme.CUSTOM_PREFIX) else extends
+    if slug in seen:
+        raise ValueError(f"extends: cyclic theme inheritance involving {slug!r}")
+    raw = raws.get(slug)
+    if raw is None:
+        return builtin_defaults()
+    spec = bench_theme.validate_theme_data(
+        raw, _resolve_base(raw.get("extends"), raws, seen | {slug}))
+    return _spec_defaults(spec)
+
+
+def discover_custom_themes(data_dir=None):
+    """Load <data dir>/themes/*.json into the custom-theme registries.
+
+    Themes may `extends` a built-in or another custom theme; invalid
+    files and inheritance cycles are skipped silently. Returns the
+    slug -> Theme map.
+    """
+    root = core.DATA if data_dir is None else Path(data_dir)
+    CUSTOM_THEMES.clear()
+    CUSTOM_NAMES.clear()
+    raws = {}
+    for path in bench_theme.list_theme_files(root):
+        try:
+            data = bench_theme.read_theme_data(path)
+            probe = bench_theme.validate_theme_data(data, builtin_defaults())
+        except (OSError, ValueError):
+            continue
+        raws.setdefault(probe.slug, data)
+    for slug in sorted(raws):
+        data = raws[slug]
+        try:
+            spec = bench_theme.validate_theme_data(
+                data, _resolve_base(data.get("extends"), raws, {slug}))
+        except (OSError, ValueError):
+            continue
+        CUSTOM_THEMES[slug] = theme_from_spec(spec)
+        CUSTOM_NAMES[slug] = spec.name
+    return CUSTOM_THEMES
 
 
 MAX_QUEUE_BATCH = 64
@@ -384,6 +541,213 @@ class NebulaSurfaces:
         hero.tag_lower(item)
 
 
+# Cap overlay working size so a huge wallpaper cannot stall a theme switch.
+MAX_OVERLAY_SIZE = (1920, 1200)
+
+
+def _hex_rgb(color):
+    return tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
+
+
+def _gradient_pil_image(gradient, size):
+    """Linear multi-stop gradient rendered small, then upscaled smooth."""
+    small_w, small_h = min(size[0], 192), min(size[1], 192)
+    stops = [_hex_rgb(color) for color in gradient.colors]
+    angle = math.radians(gradient.angle)
+    dx, dy = math.cos(angle), math.sin(angle)
+    projections = [x * dx + y * dy for x, y in
+                   ((0, 0), (small_w, 0), (0, small_h), (small_w, small_h))]
+    low, span = min(projections), max(projections) - min(projections) or 1
+    last = len(stops) - 1
+    image = PilImage.new("RGB", (small_w, small_h))
+    pixels = image.load()
+    for row in range(small_h):
+        for col in range(small_w):
+            position = (col * dx + row * dy - low) / span * last
+            index = min(int(position), last - 1)
+            fraction = position - index
+            pixels[col, row] = tuple(
+                round(stops[index][channel] * (1 - fraction) + stops[index + 1][channel] * fraction)
+                for channel in range(3))
+    if (small_w, small_h) != tuple(size):
+        image = image.resize(size, PilImage.Resampling.LANCZOS)
+    return image
+
+
+def _render_layer_onto(canvas, background, image_path):
+    """Composite one background layer onto the canvas; True when drawn."""
+    cw, ch = canvas.size
+    if background.gradient is not None:
+        image = _gradient_pil_image(background.gradient, (cw, ch)).convert("RGBA")
+    else:
+        if image_path is None:
+            return False
+        try:
+            with PilImage.open(image_path) as opened:
+                image = opened.convert("RGBA")
+        except (OSError, ValueError):
+            return False
+        image.thumbnail(MAX_OVERLAY_SIZE)
+        rotation = {90: PilImage.Transpose.ROTATE_270, 180: PilImage.Transpose.ROTATE_180,
+                    270: PilImage.Transpose.ROTATE_90}.get(background.rotation)
+        if rotation is not None:
+            image = image.transpose(rotation)
+        if background.flip in ("horizontal", "both"):
+            image = image.transpose(PilImage.Transpose.FLIP_LEFT_RIGHT)
+        if background.flip in ("vertical", "both"):
+            image = image.transpose(PilImage.Transpose.FLIP_TOP_BOTTOM)
+        if background.scale != 100 and background.mode in ("native", "tile"):
+            image = image.resize((max(1, round(image.width * background.scale / 100)),
+                                  max(1, round(image.height * background.scale / 100))),
+                                 PilImage.Resampling.LANCZOS)
+    if background.blur:
+        image = image.filter(PilImageFilter.GaussianBlur(background.blur))
+    # Enhance RGB only: Pillow enhancers would also scale the alpha band.
+    enhancers = ((PilImageEnhance.Brightness, background.brightness),
+                 (PilImageEnhance.Contrast, background.contrast),
+                 (PilImageEnhance.Color, background.saturation))
+    if any(factor != 1.0 for _, factor in enhancers):
+        alpha = image.getchannel("A")
+        rgb = image.convert("RGB")
+        for enhancer, factor in enhancers:
+            if factor != 1.0:
+                rgb = enhancer(rgb).enhance(factor)
+        image = rgb.convert("RGBA")
+        image.putalpha(alpha)
+    if background.opacity < 1:
+        image.putalpha(image.getchannel("A").point(lambda a: int(a * background.opacity)))
+    if background.gradient is not None:
+        canvas.paste(image, (0, 0), image)
+    elif background.mode == "tile":
+        offset_x, offset_y = background.x % image.width, background.y % image.height
+        for top in range(offset_y - image.height, ch, image.height):
+            for left in range(offset_x - image.width, cw, image.width):
+                canvas.paste(image, (left, top), image)
+    else:
+        if background.mode == "stretch":
+            image = image.resize((cw, ch), PilImage.Resampling.LANCZOS)
+        elif background.mode == "cover":
+            scale = max(cw / image.width, ch / image.height)
+            image = image.resize((round(image.width * scale), round(image.height * scale)),
+                                 PilImage.Resampling.LANCZOS)
+        left, top = bench_theme.clamp_overlay_origin(cw, ch, image.width, image.height,
+                                                     background.x, background.y, background.anchor)
+        canvas.paste(image, (left, top), image)
+    return True
+
+
+def _overlay_pil_image(background, image_path, container_size, base_color):
+    """Render one background layer to a container-sized PIL Image.
+
+    Returns None when Pillow is unavailable or a file image cannot be
+    read; the caller then keeps the solid palette background. The layer
+    is composited over `base_color` at the clamped (x, y, anchor) origin.
+    """
+    if PilImage is None:
+        return None
+    cw, ch = max(1, int(container_size[0])), max(1, int(container_size[1]))
+    canvas = PilImage.new("RGB", (cw, ch), _hex_rgb(base_color))
+    if not _render_layer_onto(canvas, background, image_path):
+        return None
+    return canvas
+
+
+def _overlay_layers_image(layers, data_dir, container_size, base_color):
+    """Composite a layer stack (bottom first) over the base color."""
+    if PilImage is None:
+        return None
+    cw, ch = max(1, int(container_size[0])), max(1, int(container_size[1]))
+    canvas = PilImage.new("RGB", (cw, ch), _hex_rgb(base_color))
+    for layer in layers:
+        path = bench_theme.resolve_background_image(layer.image, data_dir)
+        _render_layer_onto(canvas, layer, path)
+    return canvas
+
+
+class ThemeOverlay:
+    """Draw a custom theme's background image behind the page body.
+
+    Debounced like NebulaSurfaces (55 ms settle timer, size-watched);
+    silently inactive when the theme sets no image, Pillow is missing,
+    or the image file is unreadable.
+    """
+
+    def __init__(self, studio):
+        self.studio = studio
+        self.timer = None
+        self._key = None
+
+    def background(self):
+        return getattr(self.studio.theme, "background", None) or bench_theme.BackgroundTokens()
+
+    def layers(self):
+        theme = self.studio.theme
+        layers = getattr(theme, "background_layers", ()) or ()
+        if layers:
+            return layers
+        background = self.background()
+        return (background,) if background.image or background.gradient else ()
+
+    def active(self):
+        return bool(self.layers())
+
+    def cancel(self):
+        if self.timer is not None:
+            self.studio.after_cancel(self.timer)
+            self.timer = None
+
+    def schedule(self):
+        if self.active():
+            self.cancel()
+            self.timer = self.studio.after(55, self.draw)
+
+    def watch(self, widget):
+        geometry = None
+
+        def configured(event):
+            nonlocal geometry
+            size = event.width, event.height
+            if size != geometry:
+                geometry = size
+                self.schedule()
+
+        widget.bind("<Configure>", configured, add="+")
+
+    def draw(self):
+        self.timer = None
+        app = self.studio
+        layers = self.layers()
+        body = getattr(app, "body", None)
+        if not layers or body is None or not body.winfo_exists():
+            return
+        width, height = body.winfo_width(), body.winfo_height()
+        if width < 2 or height < 2:
+            return
+        stamps = []
+        for layer in layers:
+            path = bench_theme.resolve_background_image(layer.image, core.DATA)
+            try:
+                stamp = path.stat().st_mtime_ns if path else -1
+            except OSError:
+                stamp = -1
+            stamps.append((str(path), stamp))
+        key = (tuple(stamps), width, height, layers, app.palette.bg)
+        plate = getattr(body, "theme_plate", None)
+        if key == self._key and plate is not None and plate.winfo_exists():
+            return
+        image = _overlay_layers_image(layers, core.DATA, (width, height), app.palette.bg)
+        if image is None or PilImageTk is None:
+            return
+        if plate is None or not plate.winfo_exists():
+            plate = body.theme_plate = tk.Label(body, bd=0, highlightthickness=0)
+            plate.lower()
+        plate.picture = PilImageTk.PhotoImage(image)
+        plate.configure(image=plate.picture)
+        plate.place(x=0, y=0, relwidth=1, relheight=1, bordermode="ignore")
+        plate.lower()
+        self._key = key
+
+
 class SidebarDropdown(tk.Menubutton):
     """Reliable menu dropdown used in the sidebar (native menus always open)."""
 
@@ -474,12 +838,16 @@ class Studio(tk.Tk):
                 core.project_test_kit(item)
                 core.project_run_queue(item)
                 item.setdefault("local_builds", [])
+        # No job can be live before the first window; a saved "running" row is stale.
+        if core.reset_stale_queue_running(self.state):
+            core.write_json(core.DATA / "projects.json", self.state)
         self.style = ttk.Style(self)
         self.style.theme_use("clam")
         self.default_field_borders = {name: self.style.map(name, "bordercolor")
                                       for name in ("TEntry", "TCombobox")}
         self.default_background = self.style.map(".", "background")
         self.default_trough = self.style.lookup(".", "troughcolor")
+        self.default_scrollbar_width = self.style.lookup("Vertical.TScrollbar", "width")
         self.default_check = self.style.lookup("TCheckbutton", "indicatorbackground")
         self.default_check_map = self.style.map("TCheckbutton", "indicatorbackground")
         self._logo_cache = {}
@@ -494,6 +862,8 @@ class Studio(tk.Tk):
         self.crash_banner = None
         self.crash_banner_bar = None
         self.update_messages = queue.Queue()
+        self.integrity_messages = queue.Queue()
+        self.fairbench_messages = queue.Queue()
         self.update_cache = {}
         self.visibility_cache = {}
         self.visibility_pending = set()
@@ -537,6 +907,9 @@ class Studio(tk.Tk):
         self.queue_selection_ids = None
         self.active_queue_item_id = ""
         self.fairbench_run = None
+        self._fairbench_pending = None
+        self._integrity_pending = None
+        self._sha_continue_decision = None
         self.last_failed_run = ""
         self.queue_tree = None
         self.gate_labels = {}
@@ -550,6 +923,7 @@ class Studio(tk.Tk):
         self.macabre_sigil = None
         self.macabre_run_paint = None
         self.nebula_surfaces = NebulaSurfaces(self)
+        self.theme_overlay = ThemeOverlay(self)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.status = tk.StringVar(value="Ready")
         self.sidebar = tk.Frame(self, pady=20, highlightthickness=1)
@@ -599,11 +973,20 @@ class Studio(tk.Tk):
         return self.theme is THEMES[MACABRE_THEME]
 
     def font(self, size, weight="normal", family="Segoe UI"):
+        tokens = getattr(self.theme, "fonts", None) or bench_theme.FontTokens()
+        if family == "Segoe UI" and tokens.family:
+            family = tokens.family
+        elif family == "Consolas" and tokens.mono_family:
+            family = tokens.mono_family
         if core.PLATFORM == "linux":
             family = {"Segoe UI": "DejaVu Sans", "Consolas": "DejaVu Sans Mono"}.get(family, family)
-        return family, size + self.theme.layout.font_delta, weight
+        return family, size + self.theme.layout.font_delta + tokens.size_delta, weight
 
     def heading_font(self, size):
+        tokens = getattr(self.theme, "fonts", None) or bench_theme.FontTokens()
+        size = size + tokens.heading_size_delta
+        if tokens.heading_family:
+            return self.font(size, "bold", tokens.heading_family)
         family = ("DejaVu Serif" if core.PLATFORM == "linux" else "Georgia") if self.macabre else "Segoe UI"
         return self.font(size, "bold", family)
 
@@ -631,9 +1014,29 @@ class Studio(tk.Tk):
         style.map("Treeview", background=[("selected", p.select)], foreground=[("selected", p.text)])
         style.configure("Treeview.Heading", font=self.font(10, "bold"), padding=(10, 8),
                         background=p.panel, foreground=p.text)
+        # ttk buttons cannot do relief/border tokens (tk.Button buttons do);
+        # apply the font/padding/color tokens here where a theme sets them.
+        bt = getattr(self.theme, "buttons", None) or bench_theme.ButtonTokens()
+        if (bt.padx is not None or bt.pady is not None or bt.fg or bt.bg or bt.active_fg
+                or bt.active_bg or bt.primary_bg or bt.font_size_delta):
+            style.configure("TButton", font=self.font(10 + bt.font_size_delta, "bold")[:2],
+                            padding=(bt.padx if bt.padx is not None else 12,
+                                     bt.pady if bt.pady is not None else 7 + layout.font_delta),
+                            foreground=bt.fg or bt.primary_fg or p.text,
+                            background=bt.bg or bt.primary_bg or p.button)
+            if bt.active_bg:
+                style.map("TButton", background=[("active", bt.active_bg)])
+            if bt.active_fg:
+                style.map("TButton", foreground=[("active", bt.active_fg)])
         style.map("Treeview.Heading", background=[("active", p.select)])
-        style.configure("Vertical.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
-        style.configure("Horizontal.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
+        sc = getattr(self.theme, "scrollbars", None) or bench_theme.ScrollbarTokens()
+        scrollbar_kw = {"background": p.select, "troughcolor": p.field,
+                        "arrowcolor": sc.arrow_color or p.muted}
+        width = sc.width if sc.width is not None else getattr(self, "default_scrollbar_width", None)
+        if width:
+            scrollbar_kw["width"] = width
+        style.configure("Vertical.TScrollbar", **scrollbar_kw)
+        style.configure("Horizontal.TScrollbar", **scrollbar_kw)
         menu_bg, menu_fg = ("#E6D4B2", "#2F2118") if self.macabre else (p.field, p.text)
         menu_selected = "#77362F" if self.macabre else p.select
         for option, value in (("background", menu_bg), ("foreground", menu_fg),
@@ -658,6 +1061,9 @@ class Studio(tk.Tk):
         except Exception:
             self.logo_image = tk.PhotoImage(width=1, height=1)
             self.logo_image.transparency_set(0, 0)
+        custom_logo = self._custom_logo()
+        if custom_logo is not None:
+            self.logo_image = custom_logo
         self.nebula_logo = None
         if self.nebula:
             logo = self.nebula_logo = tk.Canvas(self.sidebar, width=layout.logo_size, height=layout.logo_size,
@@ -708,7 +1114,7 @@ class Studio(tk.Tk):
         if self.macabre and (wax := self.macabre_icon(theme_caption, "wax", (15, 16))):
             wax.pack(side="left", padx=(5, 0))
         self.theme_picker = SidebarDropdown(
-            selectors, list(THEMES), theme_name(self.state.get("theme")),
+            selectors, theme_picker_values(), theme_display(self.state.get("theme")),
             lambda: self.safely(self.switch_theme))
         self.theme_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
                                        self.palette.text)
@@ -781,7 +1187,9 @@ class Studio(tk.Tk):
         saved = core.read_json(core.DATA / "projects.json")
         if not isinstance(saved, dict):
             saved = None
-        self.theme = THEMES[theme_name((saved or {}).get("theme"))]
+        discover_custom_themes(core.DATA)
+        self.theme_choice = theme_name((saved or {}).get("theme"))
+        self.theme = resolve_theme(self.theme_choice)
         self.animate_launcher = bool((saved or {}).get("animate_launcher", True))
         if saved is not None and not self.animate_launcher:
             return saved
@@ -863,6 +1271,7 @@ class Studio(tk.Tk):
             self.sync_motion()
             if self.nebula and self.winfo_viewable():
                 self.nebula_surfaces.schedule()
+            self.theme_overlay.schedule()
 
     def sync_motion(self):
         allowed = self.moving_allowed()
@@ -958,6 +1367,23 @@ class Studio(tk.Tk):
             start = width * (.48 + .46 * ((elapsed % 4.6) / 4.6))
             hero.coords("glint", start, height - 3, min(width - 2, start + 54), height - 3)
 
+    def _custom_logo(self):
+        """Theme logo image (sidebar only), or None to keep the built-in."""
+        tokens = getattr(self.theme, "logo", None) or bench_theme.LogoTokens()
+        if not tokens.image or PilImage is None or PilImageTk is None:
+            return None
+        path = bench_theme.resolve_background_image(tokens.image, core.DATA)
+        size = self.theme.layout.logo_size
+        try:
+            with PilImage.open(path) as opened:
+                image = opened.convert("RGBA")
+        except (OSError, ValueError):
+            return None
+        image.thumbnail((size, size))
+        if tokens.opacity < 1:
+            image.putalpha(image.getchannel("A").point(lambda a: int(a * tokens.opacity)))
+        return PilImageTk.PhotoImage(image)
+
     def logo(self):
         # The supplied artwork is monochrome. Render its luminance as opacity so the
         # original mark, including its antialiased edges, sits directly on the sidebar.
@@ -1019,31 +1445,54 @@ class Studio(tk.Tk):
 
     def button(self, parent, text, action, primary=False, danger=False, *, action_style=None):
         command = lambda: self.safely(action)
+        # Theme button tokens override metrics/colors only where set;
+        # None keeps the built-in values below (relief/bd need tk.Button).
+        bt = getattr(self.theme, "buttons", None) or bench_theme.ButtonTokens()
+        relief = bt.relief or "flat"
+        border = bt.border_width if bt.border_width is not None else 0
+        cursor = bt.cursor or "hand2"
+        disabled_fg = bt.disabled_fg or self.palette.disabled
+        size_delta = bt.font_size_delta
         if self.roomy and action_style:
             # Solid colours only: ttk gradient image elements are re-scaled by Tk on
             # every repaint, which made navigation/switching lag badly at high DPI.
-            return tk.Button(parent, text=text, command=command, cursor="hand2",
-                             bg=self.palette.action_solid, fg=self.palette.action_text,
-                             activeforeground=self.palette.action_text,
-                             activebackground=self.palette.action_pressed,
-                             disabledforeground=self.palette.disabled, relief="flat", bd=0,
-                             highlightthickness=2, highlightbackground=(
+            return tk.Button(parent, text=text, command=command, cursor=cursor,
+                             bg=bt.bg or bt.primary_bg or self.palette.action_solid,
+                             fg=bt.fg or bt.primary_fg or self.palette.action_text,
+                             activeforeground=bt.active_fg or bt.primary_fg or self.palette.action_text,
+                             activebackground=bt.active_bg or self.palette.action_pressed,
+                             disabledforeground=disabled_fg, relief=relief, bd=border,
+                             highlightthickness=bt.highlight_width if bt.highlight_width is not None else 2,
+                             highlightbackground=(
                                  self.palette.action_solid if self.nebula else self.palette.accent),
                              highlightcolor=self.palette.accent, takefocus=True,
-                             font=self.font(14 if action_style == "Run" else 10, "bold"),
-                             padx=14, pady=13 if action_style == "Run" else 7 + self.theme.layout.font_delta)
+                             font=self.font((14 if action_style == "Run" else 10) + size_delta, "bold"),
+                             padx=bt.padx if bt.padx is not None else 14,
+                             pady=bt.pady if bt.pady is not None else
+                             13 if action_style == "Run" else 7 + self.theme.layout.font_delta)
         p = self.palette
-        fg = p.action_text if primary else p.danger if danger else p.text
-        primary_bg = p.action_solid if self.macabre else p.accent
+        if primary:
+            fg = bt.fg or bt.primary_fg or p.action_text
+            bg = bt.bg or bt.primary_bg or (p.action_solid if self.macabre else p.accent)
+        elif danger:
+            fg = bt.fg or bt.danger_fg or p.danger
+            bg = bt.bg or bt.danger_bg or p.button
+        else:
+            fg = bt.fg or p.text
+            bg = bt.bg or p.button
         outline = ("#A66E50" if primary else "#745C43") if self.macabre else p.accent if primary else p.line
-        return tk.Button(parent, text=text, command=command, cursor="hand2",
-                         bg=primary_bg if primary else p.button, fg=fg, activeforeground=fg,
-                         activebackground=p.action_hover if primary else p.select,
-                         disabledforeground=p.disabled, relief="flat", bd=0, highlightthickness=1,
+        return tk.Button(parent, text=text, command=command, cursor=cursor,
+                         bg=bg, fg=fg,
+                         activeforeground=bt.active_fg or fg,
+                         activebackground=bt.active_bg or (p.action_hover if primary else p.select),
+                         disabledforeground=disabled_fg, relief=relief, bd=border,
+                         highlightthickness=bt.highlight_width if bt.highlight_width is not None else 1,
                          highlightbackground=outline, highlightcolor=p.accent,
-                         takefocus=True, font=(self.heading_font(12) if self.macabre and action_style == "Run"
-                                               else self.font(10, "bold" if primary else "normal")),
-                         padx=12, pady=7 + self.theme.layout.font_delta)
+                         takefocus=True, font=(self.heading_font(12 + size_delta)
+                                               if self.macabre and action_style == "Run"
+                                               else self.font(10 + size_delta, "bold" if primary else "normal")),
+                         padx=bt.padx if bt.padx is not None else 12,
+                         pady=bt.pady if bt.pady is not None else 7 + self.theme.layout.font_delta)
 
     def safely(self, callback):
         try:
@@ -1121,8 +1570,8 @@ class Studio(tk.Tk):
     def switch_theme(self):
         previous = self.state.get("theme")
         previous_theme = self.theme
-        choice = theme_name(self.theme_picker.get())
-        if THEMES[choice] is self.theme:
+        choice = theme_stored(self.theme_picker.get())
+        if choice == getattr(self, "theme_choice", theme_name(previous)):
             return
         editor_view, build_view, result_view = self._theme_view_capture()
         self.state["theme"] = choice
@@ -1133,11 +1582,12 @@ class Studio(tk.Tk):
                 self.state.pop("theme", None)
             else:
                 self.state["theme"] = previous
-            self.theme_picker.set(theme_name(previous))
+            self.theme_picker.set(theme_display(previous))
             raise
 
         def rebuild(theme):
             self.nebula_surfaces.cancel()
+            self.theme_overlay.cancel()
             self.theme = theme
             self.configure_theme()
             self.art.clear_cache()
@@ -1150,7 +1600,8 @@ class Studio(tk.Tk):
             self._theme_view_restore(build_view, result_view)
 
         try:
-            rebuild(THEMES[choice])
+            rebuild(resolve_theme(choice))
+            self.theme_choice = choice
         except Exception:
             self.theme = previous_theme
             if previous is None:
@@ -1166,7 +1617,7 @@ class Studio(tk.Tk):
             except Exception:
                 pass
             try:
-                self.theme_picker.set(theme_name(previous))
+                self.theme_picker.set(theme_display(previous))
             except Exception:
                 pass
             raise
@@ -1250,6 +1701,7 @@ class Studio(tk.Tk):
 
     def destroy(self):
         self.nebula_surfaces.cancel()
+        self.theme_overlay.cancel()
         for name in ("motion_timer", "poll_timer", "hardware_timer", "app_update_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
@@ -1263,6 +1715,7 @@ class Studio(tk.Tk):
         self.fields.clear()
         self.field_values.clear()
         self.nebula_surfaces.cancel()
+        self.theme_overlay.cancel()
         self.nebula_surfaces.cards = ()
         self.hero = None
         self.transfer_card = None
@@ -1302,6 +1755,7 @@ class Studio(tk.Tk):
                 self.nebula_surfaces.watch(self.body)
         if self.macabre and page in ("Results", "Settings"):
             self.detail_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
+        self.theme_overlay.watch(self.body)
         render_page = {"Workspace": self.workspace, "Builds": lambda: self.builds(scan=not restyle),
                        "Settings": lambda: self.settings(editor_view), "Results": self.result_page}[page]
         if restyle:
@@ -1310,6 +1764,7 @@ class Studio(tk.Tk):
             self.safely(render_page)
         self.sync_motion()
         self.nebula_surfaces.schedule()
+        self.theme_overlay.schedule()
 
     def page_header(self, page):
         title, glyph = NAV_TABS[page]
@@ -1341,8 +1796,15 @@ class Studio(tk.Tk):
 
     def card(self, parent, title=None, *, engraved=True, background=None):
         padx, pady = self.theme.layout.card_padding
+        borders = getattr(self.theme, "borders", None) or bench_theme.BorderTokens()
+        frame_kw = {}
+        if borders.relief:
+            frame_kw = {"relief": borders.relief,
+                        "bd": borders.width if borders.width is not None else 2}
         panel = tk.Frame(parent, bg=background or self.palette.panel, padx=padx, pady=pady,
-                         highlightbackground=self.palette.line, highlightthickness=1)
+                         highlightbackground=borders.color or self.palette.line,
+                         highlightthickness=borders.width if borders.width is not None else 1,
+                         **frame_kw)
         if self.macabre and engraved:
             self.macabre_plate(panel)
         if title:
@@ -3474,20 +3936,58 @@ class Studio(tk.Tk):
         if self.job:
             raise ValueError("Wait for the current build or benchmark to finish.")
 
-    def confirm_run_integrity(self, slugs=None):
-        checks = core.verify_project_shas(self.project, slugs=slugs)
-        issues = [c for c in checks if c["status"] in ("mismatch", "modified")]
+    def confirm_run_integrity(self, slugs=None, proceed=None, cancel=None):
+        if self._integrity_pending is not None:
+            raise ValueError("SHA-256 verification is already in progress.")
+        if not self.queue_active:
+            self._sha_continue_decision = None
+        project = dict(self.project)
+        self._integrity_pending = (proceed, cancel)
+        self.status.set("Verifying SHA-256 hashes…")
+
+        def worker():
+            try:
+                checks = core.verify_project_shas(project, slugs=slugs)
+            except Exception as error:
+                self.integrity_messages.put((False, str(error)))
+            else:
+                self.integrity_messages.put((True, checks))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_integrity(self):
+        pending = getattr(self, "_integrity_pending", None)
+        if pending is None:
+            return
+        try:
+            ok, payload = self.integrity_messages.get_nowait()
+        except queue.Empty:
+            return
+        self._integrity_pending = None
+        proceed, cancel = pending
+        if not ok:
+            cancel(str(payload))
+            return
+        issues = [c for c in payload if c["status"] in ("mismatch", "modified")]
         if not issues:
-            return True
+            proceed()
+            return
+        decision = getattr(self, "_sha_continue_decision", None)
+        if self.queue_active and decision is not None:
+            (proceed if decision else cancel)()
+            return
         preview = "\n".join(f"• {c['name']}: {c['detail']}" for c in issues[:8])
         if len(issues) > 8:
             preview += f"\n…and {len(issues) - 8} more."
-        return messagebox.askyesno(
+        answer = messagebox.askyesno(
             "SHA-256 mismatch detected",
             f"The following files failed SHA-256 verification:\n\n{preview}\n\n"
             "Continue running the benchmark anyway?",
             parent=self,
         )
+        if self.queue_active:
+            self._sha_continue_decision = bool(answer)
+        (proceed if answer else cancel)()
 
     def _single_run_queue_item(self):
         items = core.project_run_queue(self.project)
@@ -3534,8 +4034,8 @@ class Studio(tk.Tk):
             raise ValueError("No unpaused run queue items are available. Add builds to the Run Queue first.")
         for item in items:
             item["status"] = "queued"
-            item["last_result"] = ""
         self.queue_active = True
+        self._sha_continue_decision = None
         self.queue_selection_ids = selected
         self.status.set(f"Run queue started · {len(items)} item(s)")
         self.save()
@@ -3551,6 +4051,7 @@ class Studio(tk.Tk):
                     and (allowed is None or item["id"] in allowed)), None)
         if not nxt:
             self.queue_active = False
+            self._sha_continue_decision = None
             self.active_queue_item_id = ""
             self.status.set("Run queue finished")
             self.render_queue_panel()
@@ -3563,13 +4064,17 @@ class Studio(tk.Tk):
         try:
             self.start_queue_item(nxt)
         except Exception as error:
-            nxt["status"] = "error"
-            nxt["last_result"] = str(error)
-            self.active_queue_item_id = ""
-            self.save()
-            self.render_queue_panel()
-            self.status.set(f"Queue item failed · {error}")
-            self.advance_queue()
+            self._fail_queue_item(nxt, error)
+
+    def _fail_queue_item(self, item, error):
+        # Also used after async SHA verification, when no try block is live.
+        item["status"] = "error"
+        item["last_result"] = str(error)
+        self.active_queue_item_id = ""
+        self.save()
+        self.render_queue_panel()
+        self.status.set(f"Queue item failed · {error}")
+        self.advance_queue()
 
     def start_queue_item(self, item):
         if core.normalize_test_kit(item.get("test_kit")) == "fairbench":
@@ -3580,14 +4085,19 @@ class Studio(tk.Tk):
         if self.activity:
             root, code, only = core.prepare_activity_run(self.project, False)
             slugs = [only] if only else core.queue(root)
-            if not self.confirm_run_integrity(slugs):
-                raise ValueError("Run cancelled at SHA-256 verification.")
-            destination = core.check_zip_output(self.project)
-            self.job = (core.start_activity(root, code, only, self.elevate.get(), False), "Benchmark", root)
-            self.start_disk_guard(root, self.project.get("build_dir"))
-            self.activity_zip_project = dict(self.project) if destination else None
-            self.status.set(f"Benchmark starting · {item.get('name') or item.get('slug')}")
-            self.sync_motion()
+
+            def proceed():
+                destination = core.check_zip_output(self.project)
+                self.job = (core.start_activity(root, code, only, self.elevate.get(), False), "Benchmark", root)
+                self.start_disk_guard(root, self.project.get("build_dir"))
+                self.activity_zip_project = dict(self.project) if destination else None
+                self.status.set(f"Benchmark starting · {item.get('name') or item.get('slug')}")
+                self.sync_motion()
+
+            def cancel(error=None):
+                self._fail_queue_item(item, ValueError(error or "Run cancelled at SHA-256 verification."))
+
+            self.confirm_run_integrity(slugs, proceed, cancel)
         else:
             self.custom_job("run")
 
@@ -3628,24 +4138,29 @@ class Studio(tk.Tk):
                 self.render_queue_panel()
                 raise
             return
+
+        def cancel_integrity(error=None):
+            if error:
+                messagebox.showerror("Benchmark Studio", error, parent=self)
+
         if self.activity:
             if fresh and (self.kit / "results").exists() and not messagebox.askyesno(
                     "Start fresh run", "Archive the current results and start a new run?", parent=self):
                 return
             root, code, only = core.prepare_activity_run(self.project, fresh)
             slugs = [only] if only else core.queue(root)
-            if not self.confirm_run_integrity(slugs):
-                return
-            destination = core.check_zip_output(self.project)
-            self.job = (core.start_activity(root, code, only, self.elevate.get(), fresh), "Benchmark", root)
-            self.start_disk_guard(root, self.project.get("build_dir"))
-            self.activity_zip_project = dict(self.project) if destination else None
-            self.status.set("Benchmark starting")
-            self.sync_motion()
+
+            def proceed():
+                destination = core.check_zip_output(self.project)
+                self.job = (core.start_activity(root, code, only, self.elevate.get(), fresh), "Benchmark", root)
+                self.start_disk_guard(root, self.project.get("build_dir"))
+                self.activity_zip_project = dict(self.project) if destination else None
+                self.status.set("Benchmark starting")
+                self.sync_motion()
+
+            self.confirm_run_integrity(slugs, proceed, cancel_integrity)
         else:
-            if not self.confirm_run_integrity():
-                return
-            self.custom_job("run")
+            self.confirm_run_integrity(None, lambda: self.custom_job("run"), cancel_integrity)
 
     def start_disk_guard(self, *roots):
         self.stop_disk_guard()
@@ -3702,29 +4217,64 @@ class Studio(tk.Tk):
         self.sync_motion()
         thread.start()
 
-    def finish_fairbench_job(self, code):
+    def _begin_fairbench_collect(self, code, guard):
         run_info, self.fairbench_run = self.fairbench_run, None
+        self._fairbench_pending = {"run_info": run_info, "code": code, "guard": guard}
         if not run_info:
-            return {"status": "INVALID", "reason": "FairBench run metadata was lost.", "ui_status": "FairBench invalid"}
-        result = core.collect_fairbench_result(run_info, code)
-        index = getattr(self, "fairbench_project_index", self.state.get("active", 0))
-        projects = self.state.get("projects", [])
-        project = projects[index] if 0 <= index < len(projects) else self.project
-        if result.get("status") == "COMPLETED":
+            self.fairbench_messages.put((True, {"status": "INVALID",
+                                                 "reason": "FairBench run metadata was lost.",
+                                                 "ui_status": "FairBench invalid"}))
+            return
+
+        def worker():
             try:
-                result["imported_zip"] = core.pull_fairbench_result(project, result)
-                result["ui_status"] = "FairBench finished"
-                self.show_benchmark_done(Path(run_info["root"]), "FairBench finished")
+                result = core.collect_fairbench_result(run_info, code)
             except Exception as error:
-                result.update(status="INVALID", reason=str(error), ui_status="FairBench result pull failed")
-        if result.get("status") != "COMPLETED":
-            self.last_failed_run = result.get("failed_run_dir", "")
-            self.show_fairbench_failed(result)
-            result["ui_status"] = ("FairBench cancelled" if result.get("status") == "CANCELLED" else "FairBench invalid")
-        project["fairbench_last"] = {key: result.get(key, "") for key in
-                                     ("status", "zip_path", "failed_run_dir", "reason", "log", "ui_status")}
-        core.write_json(core.DATA / "projects.json", self.state)
-        return result
+                self.fairbench_messages.put((False, str(error)))
+            else:
+                self.fairbench_messages.put((True, result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_fairbench_job(self, message):
+        pending = getattr(self, "_fairbench_pending", None)
+        run_info = pending.get("run_info") if pending else None
+        guard = pending.get("guard") if pending else None
+        try:
+            ok, payload = message
+            if not run_info:
+                result = {"status": "INVALID", "reason": "FairBench run metadata was lost.",
+                          "ui_status": "FairBench invalid"}
+            elif ok:
+                result = payload
+            else:
+                result = {"status": "INVALID", "reason": str(payload), "ui_status": "FairBench invalid",
+                          "log": str(run_info.get("log", "")), "failed_run_dir": "", "zip_path": ""}
+            if run_info:
+                index = getattr(self, "fairbench_project_index", self.state.get("active", 0))
+                projects = self.state.get("projects", [])
+                project = projects[index] if 0 <= index < len(projects) else self.project
+                if result.get("status") == "COMPLETED":
+                    try:
+                        result["imported_zip"] = core.pull_fairbench_result(project, result)
+                        result["ui_status"] = "FairBench finished"
+                        self.show_benchmark_done(Path(run_info["root"]), "FairBench finished")
+                    except Exception as error:
+                        result.update(status="INVALID", reason=str(error), ui_status="FairBench result pull failed")
+                if result.get("status") != "COMPLETED":
+                    self.last_failed_run = result.get("failed_run_dir", "")
+                    self.show_fairbench_failed(result)
+                    result["ui_status"] = ("FairBench cancelled" if result.get("status") == "CANCELLED" else "FairBench invalid")
+                project["fairbench_last"] = {key: result.get(key, "") for key in
+                                             ("status", "zip_path", "failed_run_dir", "reason", "log", "ui_status")}
+                core.write_json(core.DATA / "projects.json", self.state)
+            return result, guard
+        finally:
+            # Clearing here (not on the next poll) stops a collect failure
+            # from replaying as a second, metadata-lost result.
+            self._fairbench_pending = None
+            self.fairbench_run = None
+            self.job = None
 
     def show_fairbench_failed(self, result):
         dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
@@ -3766,6 +4316,7 @@ class Studio(tk.Tk):
             self.poll_visibility()
             self.poll_latest_refs()
             self.poll_app_update()
+            self.poll_integrity()
             if not self.job:
                 return
             proc, label, kit = self.job
@@ -3785,7 +4336,14 @@ class Studio(tk.Tk):
                     pass
                 guard = self.stop_disk_guard()
                 if label == "FairBench":
-                    result = self.finish_fairbench_job(code)
+                    if getattr(self, "_fairbench_pending", None) is None:
+                        self._begin_fairbench_collect(code, guard)
+                        return
+                    try:
+                        message = self.fairbench_messages.get_nowait()
+                    except queue.Empty:
+                        return
+                    result, guard = self.finish_fairbench_job(message)
                     job_success = result.get("status") == "COMPLETED"
                     status = result.get("ui_status") or f"FairBench {result.get('status', '').lower()}"
                 elif code:
@@ -3844,6 +4402,7 @@ class Studio(tk.Tk):
                 resume_queue = self.queue_active and job_success
                 if not job_success:
                     self.queue_active = False
+                    self._sha_continue_decision = None
                 self.save()
                 self.render_queue_panel()
             self.status.set(status)

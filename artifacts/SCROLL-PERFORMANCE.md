@@ -57,11 +57,15 @@ Heartbeat intervals measure event-loop responsiveness, not displayed FPS or inpu
 
 ## Reproduction
 
+Run these commands from the repository root. The measurement tool requires Tk, a graphical session, and `psutil`. Baseline comparisons also require the `v0.1.8` Git tag.
+
 ```powershell
 python -m unittest discover -s tests
-python tests/scroll_performance.py --seconds 4 --repeats 3
-python tests/scroll_performance.py --suite app --seconds 4 --repeats 3 --output artifacts/scroll-app.json
-python tests/scroll_performance.py --worker smooth --scenario canvas120 --seconds 30 --native-timers
+python tools/scroll_performance.py --seconds 4 --repeats 3
+python tools/scroll_performance.py --suite app --seconds 4 --repeats 3 --output artifacts/scroll-app.json
+python tools/scroll_performance.py --worker smooth --scenario canvas120 --seconds 30 --native-timers
 ```
+
+Run `python tools/build_scroll_report.py` to rebuild this Markdown report and the HTML chart from the recorded measurements.
 
 Raw data: scroll-performance.json (before table rate adjustment), scroll-tables-final.json, scroll-app.json, scroll-soak.json. scroll-before.json is the exploratory pre-fix run, whose observer/timer settings differ; its CPU values are not directly comparable to the repeated runs.

@@ -1,6 +1,6 @@
 """Reproducible fresh-process Tk scrolling benchmark; no user profile or network.
 
-Run: python tests/scroll_performance.py --output artifacts/scroll-performance.json
+Run: python tools/scroll_performance.py --output artifacts/scroll-performance.json
 CPU percent is percent of ONE logical CPU, not total machine capacity.
 Windows are mapped offscreen: Tk rendering is included, compositor/GPU cost is not.
 """
